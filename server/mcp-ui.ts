@@ -8,8 +8,8 @@ import { assertAccess } from './auth.ts';
 import { api } from './api.ts';
 import { HttpError, get } from './db.ts';
 import * as notes from './notes.ts';
-import { generateHTML } from '@tiptap/html/server';
-import { extensions, markdown } from '../shared/schema.ts';
+import { renderMarkdown } from './render.ts';
+import { markdown } from '../shared/schema.ts';
 import type { JSONContent } from '@tiptap/core';
 
 type Register = <S extends z.ZodRawShape>(name: string, description: string, input: S, write: boolean,
@@ -177,7 +177,7 @@ export function registerUiTools(user: User, tool: Register) {
         return { url: url.href };
     });
     tool('preview_note', 'Render a note as read-only HTML.', { noteId: id }, false,
-        a => ({ html: generateHTML(markdown.parse(source(a.noteId)), extensions) }));
+        async a => ({ html: await renderMarkdown(source(a.noteId)) }));
     tool('note_contents', 'List the headings shown in the note’s table of contents, in reading order.', { noteId: id }, false, a => {
         const headings: { level: number; text: string }[] = [];
         const visit = (node: JSONContent) => {

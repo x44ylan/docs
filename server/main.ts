@@ -3,13 +3,12 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
 import { getRequestListener, serve } from '@hono/node-server';
-import { generateHTML } from '@tiptap/html/server';
 import { Hono } from 'hono';
-import { extensions, markdown } from '../shared/schema.ts';
 import { api, apiError, fileAt, sendFile } from './api.ts';
 import type { User } from './auth.ts';
 import { dataDir, get, HttpError } from './db.ts';
-import { local, mcp } from './mcp.ts';
+import { fileResponse } from './file-response.ts';
+import { renderMarkdown } from './render.ts';
 import * as notes from './notes.ts';
 import { hocuspocus, snapshotAll, upgrade } from './sync.ts';
 
@@ -27,7 +26,7 @@ app.use(async (c, next) => {
 
 // `/up?documents` also lists the live documents held in memory.
 app.get('/up', c => c.text(c.req.query('documents') === undefined ? 'ok' : `ok ${[...hocuspocus.documents.keys()].sort().join(' ')}`.trim()));
-app.all('/mcp', c => mcp(c.req.raw));
+app.all('/mcp', async c => (await import('./mcp.ts')).mcp(c.req.raw));
 app.route('/api', api);
 
 // Public read-only links. The tunnel lets only these paths skip Access:
@@ -39,7 +38,7 @@ const shared = (token: string) => {
     return vault;
 };
 const shell = () => readFileSync(join(dist, 'index.html'), 'utf8');
-app.get('/share/:token', c => {
+app.get('/share/:token', async c => {
     // The page itself: same client, assets under the bypassed /share/build/.
     if (!c.req.header('accept')?.includes('application/json')) {
         return c.html(shell().replaceAll('"./assets/', '"./build/assets/'), 200, { 'Cache-Control': 'no-cache', 'X-Robots-Tag': 'noindex' });
@@ -51,7 +50,7 @@ app.get('/share/:token', c => {
     return c.json({
         name: vault.name,
         nodes,
-        note: note ? { id: note.id, name: note.name, path: notes.path(note.id), html: generateHTML(markdown.parse(notes.markdownOf(note.id)), extensions) } : null,
+        note: note ? { id: note.id, name: note.name, path: notes.path(note.id), html: await renderMarkdown(notes.markdownOf(note.id)) } : null,
     }, 200, { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' });
 });
 app.get('/share/:token/files', c => {
@@ -88,7 +87,7 @@ const file = (path: string) => {
 app.get('*', c => {
     const found = file(c.req.path);
     if (found) {
-        return c.body(readFileSync(found.target), 200, {
+        return fileResponse(c, found.target, {
             'Content-Type': mime[found.target.split('.').pop() ?? ''] ?? 'application/octet-stream',
             'Cache-Control': found.immutable ? 'public, max-age=31536000, immutable' : 'public, max-age=3600',
         });
@@ -107,9 +106,9 @@ const localEmail = process.env.DOCS_LOCAL_EMAIL?.toLowerCase();
 if (socketPath && localEmail) {
     if (existsSync(socketPath)) unlinkSync(socketPath);
     const owner = new Hono();
-    owner.post('/mcp', c => {
+    owner.post('/mcp', async c => {
         const user = get<User>('select id, email, name from users where email = ?', localEmail);
-        return user ? local(c.req.raw, user) : c.text('Local MCP user has not signed in to Docs yet.', 503);
+        return user ? (await import('./mcp.ts')).local(c.req.raw, user) : c.text('Local MCP user has not signed in to Docs yet.', 503);
     });
     const listener = createServer(getRequestListener(owner.fetch));
     listener.listen(socketPath, () => { chmodSync(socketPath, 0o600); console.log(`local mcp on ${socketPath}`); });

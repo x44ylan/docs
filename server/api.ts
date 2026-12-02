@@ -6,6 +6,7 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { Hono, type Context, type ErrorHandler } from 'hono';
 import { assertAccess, assertion, identify, type User } from './auth.ts';
 import { all, blobsDir, filesDir, get, HttpError, run, tx } from './db.ts';
+import { fileResponse } from './file-response.ts';
 import * as notes from './notes.ts';
 import { disconnect, edit, treeChanged } from './sync.ts';
 
@@ -309,7 +310,7 @@ export function fileAt(vaultId: number, fromId: number | null, href: string) {
 }
 
 export const sendFile = (c: Context, file: notes.Node) =>
-    c.body(readFileSync(blob(file.id)), 200, {
+    fileResponse(c, blob(file.id), {
         'Content-Type': types[file.ext ?? ''] ?? 'application/octet-stream',
         'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         'X-Content-Type-Options': 'nosniff',
