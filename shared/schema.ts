@@ -45,6 +45,13 @@ export const slug = (text: string) => text.toLowerCase().trim().replace(/[^\p{L}
 
 export const lowlight = createLowlight();
 
+// The title slot travels with Markdown exports, history and collaborative edits.
+const Subheader = TiptapNode.create({
+    name: 'subheader', group: 'block', content: 'text*', marks: '', defining: true,
+    renderHTML: () => ['div', { class: 'note-subheader' }, 0],
+    renderMarkdown: node => `::subheader ${(node.content ?? []).map(child => child.text).join('')}`,
+});
+
 // Raw HTML blocks (a line starting with `<div>`, `<!-- -->`, ...) are kept as
 // written and shown as plain text, never rendered or re-escaped.
 const HtmlBlock = TiptapNode.create({
@@ -80,6 +87,7 @@ export const extensions: AnyExtension[] = [
     TableHeader,
     TableCell,
     HtmlBlock,
+    Subheader,
 ];
 
 export const schema = getSchema(extensions);
@@ -122,7 +130,10 @@ const FRONT = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
 export const markdown = {
     parse(text: string): JSONContent {
         const front = FRONT.exec(text);
-        const doc = manager.parse(wrapHref(front ? text.slice(front[0].length) : text));
+        const source = front ? text.slice(front[0].length) : text;
+        const slot = /^(# [^\n]+\n\n)::subheader(?: ([^\n]*))?(?:\n\n|\n?$)/.exec(source);
+        const doc = manager.parse(wrapHref(slot ? slot[1] + source.slice(slot[0].length) : source));
+        if (slot) doc.content?.splice(1, 0, { type: 'subheader', content: slot[2] ? [{ type: 'text', text: slot[2] }] : [] });
         if (front) doc.content = [{ type: 'codeBlock', attrs: { language: 'frontmatter' }, content: front[1] ? [{ type: 'text', text: front[1] }] : [] }, ...(doc.content ?? [])];
         return doc;
     },

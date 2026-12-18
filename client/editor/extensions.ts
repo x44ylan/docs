@@ -5,7 +5,7 @@ import { Extension, Node as TiptapNode, type AnyExtension, type Editor, type Ran
 import { CodeBlockLowlight } from '@tiptap/extension-code-block-lowlight';
 import Heading from '@tiptap/extension-heading';
 import Image from '@tiptap/extension-image';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import Suggestion, { type SuggestionProps } from '@tiptap/suggestion';
 import { extensions as shared, slug, starterKit } from '../../shared/schema.ts';
@@ -462,6 +462,47 @@ const LightTable = (table: AnyExtension) =>
         },
     });
 
+const TitleSlot = Extension.create({
+    name: 'titleSlot',
+    addProseMirrorPlugins() {
+        const editor = this.editor;
+        return [new Plugin({ props: {
+            decorations(state) {
+                const title = state.doc.firstChild;
+                if (!editor.isEditable || title?.type.name !== 'heading' || title.attrs.level !== 1 || state.doc.maybeChild(1)?.type.name === 'subheader') return null;
+                return DecorationSet.create(state.doc, [Decoration.widget(title.nodeSize, () => {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'add-subheader';
+                    button.textContent = 'Add subheader';
+                    button.onmousedown = event => event.preventDefault();
+                    button.onclick = () => {
+                        const { doc, schema, tr } = editor.state;
+                        const pos = doc.firstChild!.nodeSize;
+                        tr.insert(pos, schema.nodes.subheader.create());
+                        editor.view.dispatch(tr.setSelection(TextSelection.create(tr.doc, pos + 1)));
+                        editor.view.focus();
+                    };
+                    return button;
+                }, { key: 'add-subheader', stopEvent: () => true })]);
+            },
+        } })];
+    },
+    addKeyboardShortcuts() {
+        const leave = () => {
+            const { $from } = this.editor.state.selection;
+            if ($from.parent.type.name !== 'subheader') return false;
+            const after = $from.after();
+            const chain = this.editor.chain();
+            if (!$from.doc.nodeAt(after)) chain.insertContentAt(after, { type: 'paragraph' });
+            chain.setTextSelection(after + 1);
+            if (!$from.parent.content.size) chain.deleteRange({ from: $from.before(), to: after });
+            return chain.run();
+        };
+        return { Enter: leave, 'Shift-Enter': leave };
+    },
+});
+
 export function editorExtensions(options: {
     file: (href: string) => string;
     openLink: (href: string) => boolean;
@@ -478,6 +519,7 @@ export function editorExtensions(options: {
         LightTable(shared.find(e => e.name === 'table')!),
         starterKit({ heading: false }),
         AnchoredHeading,
+        TitleSlot,
         codeBlock(options.rehighlight),
         image(options.file),
         Find,

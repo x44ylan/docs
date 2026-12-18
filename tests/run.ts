@@ -957,6 +957,40 @@ try {
         await page.context().close();
     });
 
+    await check('browser: a title subheader persists, shares and clears independently of the body', async () => {
+        const original = '# Sample\n\n## Details\n\nBody\n';
+        const item = await mcp('create', { vaultId: vault.id, name: 'Sample', content: original });
+        const link = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
+        const { page } = await open({ width: 390, height: 844 });
+        const url = `${base}/vaults/${vault.id}?file=${item.id}`;
+        const text = 'AbC-123 · Introduction & overview';
+        await page.goto(url);
+        await page.getByRole('button', { name: 'Add subheader' }).click();
+        await page.locator('.ProseMirror .note-subheader').waitFor();
+        await page.keyboard.insertText(text);
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(() => document.querySelector('.note .note-subheader')?.textContent?.includes('AbC-123'));
+        for (let i = 0; i < 50 && !(await mcp('read', { noteId: item.id })).content.includes(text); i++) await wait(100);
+        await page.reload();
+        await page.locator('[data-ready=true] h1 + .note-subheader').waitFor();
+        await page.goto(`${base}/share/${link}?file=${item.id}`);
+        const line = page.locator('article h1 + .note-subheader');
+        await line.waitFor();
+        assert.equal(await line.textContent(), text);
+        assert.equal(await page.locator('article :is(h1,h2,h3)').count(), 2);
+        await page.goto(url);
+        await page.locator('[data-ready=true] .note-subheader').click();
+        await page.waitForFunction(() => getSelection()?.anchorNode?.parentElement?.classList.contains('note-subheader'));
+        await page.keyboard.press('Home');
+        await page.keyboard.press('Shift+End');
+        await page.waitForFunction(expected => getSelection()?.toString() === expected, text);
+        await page.keyboard.press('Backspace');
+        await page.keyboard.press('Enter');
+        for (let i = 0; i < 50 && (await mcp('read', { noteId: item.id })).content !== original; i++) await wait(100);
+        assert.equal((await mcp('read', { noteId: item.id })).content, original);
+        await page.context().close();
+    });
+
     await check('browser: note navigation stays outside the editor and inside the shared vault', async () => {
         const first = await mcp('create', { vaultId: vault.id, parentId: child.id, name: 'First', content: '# First' });
         const last = await mcp('create', { vaultId: vault.id, parentId: child.id, name: 'Last', content: '# Last' });

@@ -83,6 +83,11 @@
 .note .broken-link, .note .broken-link a, .note a .broken-link { color: var(--muted-foreground) !important; text-decoration: line-through !important; }
 .note pre.html-block, .dark .note pre.html-block { background: transparent !important; border: 1px dashed var(--border); color: var(--muted-foreground) !important; white-space: pre-wrap; }
 .note h1 { font-size: 1.75em; }
+.note h1:has(+ .note-subheader, + .add-subheader) { margin-bottom: 0.25rem; }
+.note .note-subheader, .note .add-subheader { display: block; margin: 0 0 1.25rem; font-size: 0.875rem; line-height: 1.5; font-weight: 400; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.note .add-subheader:hover { color: var(--foreground); }
+.note .note-subheader:empty, .note [contenteditable=false] .note-subheader:has(> br:only-child) { display: none; }
+.note [contenteditable=true] .note-subheader:has(> br:only-child)::before { content: 'Add subheader'; float: left; height: 0; pointer-events: none; }
 .note h3 { font-size: 1.4em; }
 .note :where(h1, h2, h3, h4) { scroll-margin-top: 1rem; }
 .note p:empty::before, .note .is-empty::before { content: none; }
