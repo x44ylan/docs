@@ -44,14 +44,21 @@ export function Share() {
     const file = params.get('file');
 
     useEffect(() => {
-        const query = file ? `?file=${encodeURIComponent(file)}` : '';
-        void fetch(`/share/${token}${query}`, { headers: { Accept: 'application/json' } }).then(async response => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        setError('');
+        const query = file !== null ? `?file=${encodeURIComponent(file)}` : '';
+        void fetch(`/share/${token}${query}`, { signal, headers: { Accept: 'application/json' } }).then(async response => {
             const body = await response.json();
+            if (signal.aborted) return;
             if (!response.ok) return setError(body.error ?? 'This link is no longer available.');
             setData(body);
             title(body.note?.name ?? body.name);
             main.current?.scrollTo(0, 0);
+        }).catch(() => {
+            if (!signal.aborted) setError('Could not load this shared document. Please refresh to try again.');
         });
+        return () => controller.abort();
     }, [token, file]);
 
     const tree = useMemo(() => buildTree((data?.nodes ?? []).map(n => ({ ...n, vault_id: 0, ext: null, updated_at: '' }))), [data]);
@@ -170,6 +177,12 @@ export function Share() {
                         <div className="min-w-0 flex-1">
                             <div className="mx-auto max-w-[46rem] px-4 pt-6 sm:px-8 sm:pt-10">
                                 {data?.note && <NoteNavigation tree={tree} id={data.note.id} />}
+                                {data && !data.note && (
+                                    <div role="status" className="text-sm text-muted-foreground">
+                                        {file === null ? 'There are no notes to display.' : 'This note could not be found.'}
+                                        {file !== null && <button type="button" className="ml-2 underline" onClick={() => setParams({})}>Open shared home</button>}
+                                    </div>
+                                )}
                                 <article
                                     className="note prose prose-neutral dark:prose-invert max-w-none pb-24"
                                     onClick={event => {
@@ -193,20 +206,31 @@ export function Share() {
 
 function Branch({ tree, parent, depth, selected, open }: { tree: ReturnType<typeof buildTree>; parent: number | null; depth: number; selected?: number; open: (id: number) => void }) {
     const [expanded, setExpanded] = useState<Set<number>>(new Set());
+    useEffect(() => {
+        if (selected === undefined) return;
+        const ancestor = tree.children.get(parent)?.find(node => isAncestor(tree, node.id, selected));
+        if (ancestor) setExpanded(previous => new Set(previous).add(ancestor.id));
+    }, [tree, parent, selected]);
     return (
         <ul>
             {(tree.children.get(parent) ?? []).filter(n => n.kind !== 'file').map(node => {
                 const kids = !!tree.children.get(node.id)?.length;
-                const isOpen = expanded.has(node.id) || (selected !== undefined && isAncestor(tree, node.id, selected));
+                const isOpen = expanded.has(node.id);
+                const toggle = () => setExpanded(previous => {
+                    const next = new Set(previous);
+                    if (next.has(node.id)) next.delete(node.id);
+                    else next.add(node.id);
+                    return next;
+                });
                 return (
                     <li key={node.id}>
                         <div style={{ paddingLeft: depth * 14 }} className={cn('flex min-h-11 items-center rounded-md text-sm sm:min-h-8', selected === node.id ? 'bg-selected text-selected-foreground' : 'text-muted-foreground hover:bg-accent')}>
                             {kids ? (
-                                <button type="button" aria-label={isOpen ? 'Collapse' : 'Expand'} className="flex h-8 w-6 items-center justify-center" onClick={() => setExpanded(s => { const n = new Set(s); if (n.has(node.id)) { n.delete(node.id); } else { n.add(node.id); } return n; })}>
+                                <button type="button" aria-label={isOpen ? 'Collapse' : 'Expand'} aria-expanded={isOpen} className="flex h-8 w-6 items-center justify-center" onClick={toggle}>
                                     <IconChevronRight className={cn('size-3.5', isOpen && 'rotate-90')} />
                                 </button>
                             ) : <span className="w-6" />}
-                            <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" onClick={() => node.kind === 'note' && open(node.id)}>
+                            <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" disabled={node.kind === 'folder' && !kids} aria-expanded={node.kind === 'folder' && kids ? isOpen : undefined} onClick={node.kind === 'folder' ? toggle : () => open(node.id)}>
                                 {node.kind === 'folder' ? <IconFolder className="size-3.5 shrink-0" /> : <IconFileText className="size-3.5 shrink-0" />}
                                 <span className="truncate">{node.name}</span>
                             </button>
