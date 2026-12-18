@@ -87,6 +87,7 @@ const statements = new Map<string, StatementSync>();
 
 // Columns added after the first release.
 const columns = (table: string) => (db.prepare(`pragma table_info(${table})`).all() as { name: string }[]).map(c => c.name);
+if (!columns('nodes').includes('reading_position')) db.exec('alter table nodes add column reading_position integer');
 if (!columns('versions').includes('pinned')) db.exec('alter table versions add column pinned integer not null default 0');
 const prepare = (sql: string) => {
     let statement = statements.get(sql);

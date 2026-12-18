@@ -9,6 +9,7 @@ import { markdown } from '../../shared/schema.ts';
 import { api, cache, cached, type Note, type TreeNode, type User, type Vault } from '../api.ts';
 import { type Crumb, FormatIcon, Header, OfflineDot, UserMenu } from '../components/header.tsx';
 import { Palette } from '../components/palette.tsx';
+import { NoteNavigation } from '../components/note-navigation.tsx';
 import { Contents, PageOutline } from '../components/contents.tsx';
 import { FindBar, headingsOf, HistoryDialog, ShareDialog, TrashDialog } from '../components/panels.tsx';
 import { Sidebar } from '../components/sidebar.tsx';
@@ -339,6 +340,7 @@ export function VaultPage() {
                     <div className={cn('mx-auto flex min-h-full w-full', outlineWide && note && headings.length >= 2 ? '' : 'max-w-[46rem]')}>
                         <div className="min-w-0 flex-1">
                             <div className="mx-auto w-full max-w-[46rem] px-4 pt-6 sm:px-8 sm:pt-10">
+                                {note && user && <NoteNavigation tree={tree} id={note.id} />}
                                 {note && user ? (
                                     <NoteView
                                         key={note.id}

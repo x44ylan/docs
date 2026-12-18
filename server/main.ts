@@ -44,7 +44,7 @@ app.get('/share/:token', async c => {
         return c.html(shell().replaceAll('"./assets/', '"./build/assets/'), 200, { 'Cache-Control': 'no-cache', 'X-Robots-Tag': 'noindex' });
     }
     const vault = shared(c.req.param('token'));
-    const nodes = notes.tree(vault.id).filter(n => n.kind !== 'file').map(({ id, parent_id, name, kind }) => ({ id, parent_id, name, kind }));
+    const nodes = notes.tree(vault.id).filter(n => n.kind !== 'file').map(({ id, parent_id, name, kind, reading_position }) => ({ id, parent_id, name, kind, reading_position }));
     const requested = Number(c.req.query('file') ?? notes.mainNote(vault.id) ?? nodes.find(n => n.kind === 'note')?.id);
     const note = nodes.find(n => n.id === requested && n.kind === 'note');
     return c.json({

@@ -50,7 +50,7 @@ export function prefetch(path: string) {
 
 export type User = { id: number; email: string; name: string };
 export type Kind = 'note' | 'folder' | 'file';
-export type TreeNode = { id: number; vault_id: number; parent_id: number | null; name: string; kind: Kind; ext: string | null; updated_at: string };
+export type TreeNode = { reading_position?: number | null; id: number; vault_id: number; parent_id: number | null; name: string; kind: Kind; ext: string | null; updated_at: string };
 export type Vault = { id: number; name: string; owner_id: number; public: number; share_token: string | null; main: number | null; nodes: TreeNode[]; pins: number[] };
 export type Note = TreeNode & { path: string; markdown: string; backlinks: { id: number; name: string }[]; pinned: boolean };
 export type Home = {

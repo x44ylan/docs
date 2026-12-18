@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router';
 import type { TreeNode } from '../api.ts';
+import { NoteNavigation } from '../components/note-navigation.tsx';
 import { Contents, PageOutline, type Heading } from '../components/contents.tsx';
 import { Header, DocIcon } from '../components/header.tsx';
 import { buildTree, resolve } from '../tree.ts';
@@ -12,7 +13,7 @@ import type { RootContent } from 'hast';
 import { title, useTheme } from '../theme.ts';
 import { cn, IconButton, Popover, PopoverContent, PopoverTrigger } from '../ui.tsx';
 
-type Shared = { name: string; nodes: Pick<TreeNode, 'id' | 'parent_id' | 'name' | 'kind'>[]; note: { id: number; name: string; path: string; html: string } | null };
+type Shared = { name: string; nodes: Pick<TreeNode, 'id' | 'parent_id' | 'name' | 'kind' | 'reading_position'>[]; note: { id: number; name: string; path: string; html: string } | null };
 
 // Lowlight emits text and nested token spans. Keep code samples literal.
 function appendTokens(parent: Element, tokens: RootContent[]) {
@@ -32,6 +33,9 @@ export function Share() {
     const [data, setData] = useState<Shared>();
     const [error, setError] = useState('');
     const [sidebar, setSidebar] = useState(() => matchMedia('(min-width: 1024px)').matches);
+    const [width, setWidth] = useState(256);
+    const drag = useRef<{ pointer: number; offset: number } | null>(null);
+    const resize = (next: number) => setWidth(Math.max(180, Math.min(480, next)));
     const { dark, toggle } = useTheme();
     const [grammarVersion, setGrammarVersion] = useState(0);
     const [highlighter] = useState(() => createLazyLowlight(() => setGrammarVersion(version => version + 1)));
@@ -51,9 +55,10 @@ export function Share() {
     }, [token, file]);
 
     const tree = useMemo(() => buildTree((data?.nodes ?? []).map(n => ({ ...n, vault_id: 0, ext: null, updated_at: '' }))), [data]);
-    const { html, headings } = useMemo(() => {
+    const { html, headings, diagrams } = useMemo(() => {
         const headings: Heading[] = [];
-        if (!data?.note) return { html: '', headings };
+        const diagrams: string[] = [];
+        if (!data?.note) return { html: '', headings, diagrams };
         const doc = new DOMParser().parseFromString(DOMPurify.sanitize(data.note.html), 'text/html');
         doc.querySelectorAll('img').forEach(img => {
             const src = img.getAttribute('src') ?? '';
@@ -62,6 +67,13 @@ export function Share() {
         for (const code of doc.querySelectorAll('pre > code')) {
             const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9);
             const source = code.textContent;
+            if (language?.toLowerCase() === 'mermaid') {
+                const holder = doc.createElement('div');
+                holder.className = 'not-prose my-4 min-w-0';
+                holder.dataset.mermaidIndex = String(diagrams.push(source) - 1);
+                code.parentElement!.replaceWith(holder);
+                continue;
+            }
             const tokens = language && highlighter.registered(language)
                 ? highlighter.highlight(language, source)
                 : highlighter.highlightAuto(source);
@@ -75,8 +87,33 @@ export function Share() {
             element.id = `shared-section-${headings.length + 1}`;
             headings.push({ id: element.id, text, level: Number(element.tagName.slice(1)) });
         }
-        return { html: doc.body.innerHTML, headings };
+        return { html: doc.body.innerHTML, headings, diagrams };
     }, [data, token, highlighter, grammarVersion]);
+
+    useEffect(() => {
+        if (!diagrams.length) return;
+        let alive = true;
+        const mounted: { unmount: () => void }[] = [];
+        const observer = new IntersectionObserver(entries => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                observer.unobserve(entry.target);
+                const holder = entry.target as HTMLElement;
+                const source = diagrams[Number(holder.dataset.mermaidIndex)];
+                void import('../editor/previews.tsx').then(({ mountPreview }) => {
+                    if (!alive || !holder.isConnected) return;
+                    const preview = mountPreview(holder);
+                    mounted.push(preview);
+                    preview.render('mermaid', source, () => undefined);
+                });
+            }
+        }, { root: main.current, rootMargin: '600px 0px' });
+        main.current?.querySelectorAll('article [data-mermaid-index]').forEach(holder => {
+            (holder as HTMLElement).style.minHeight = '240px';
+            observer.observe(holder);
+        });
+        return () => { alive = false; observer.disconnect(); mounted.forEach(preview => preview.unmount()); };
+    }, [html, diagrams]);
 
     if (error) return <div className="flex h-dvh items-center justify-center p-6 text-sm text-muted-foreground">{error}</div>;
     return (
@@ -101,24 +138,50 @@ export function Share() {
             />
             <div className="flex min-h-0 flex-1">
                 {sidebar && data && (
-                    <aside className="w-64 shrink-0 overflow-y-auto border-r bg-popover p-2 max-lg:absolute max-lg:top-14 max-lg:bottom-0 max-lg:left-0 max-lg:z-30 max-lg:w-[80%] max-lg:max-w-[300px]">
-                        <Branch tree={tree} parent={null} depth={0} selected={data.note?.id} open={id => { setParams({ file: String(id) }); if (innerWidth < 1024) setSidebar(false); }} />
+                    <aside style={{ width }} className="relative shrink-0 border-r bg-popover max-lg:absolute max-lg:top-14 max-lg:bottom-0 max-lg:left-0 max-lg:z-30 max-lg:w-[80%]! max-lg:max-w-[300px]">
+                        <div className="h-full overflow-y-auto p-2">
+                            <Branch tree={tree} parent={null} depth={0} selected={data.note?.id} open={id => { setParams({ file: String(id) }); if (innerWidth < 1024) setSidebar(false); }} />
+                        </div>
+                        <div
+                            role="separator" aria-label="Resize notes sidebar" aria-orientation="vertical" tabIndex={0}
+                            aria-valuemin={180} aria-valuemax={480} aria-valuenow={width}
+                            className="absolute inset-y-0 -right-1 z-10 w-2 cursor-col-resize touch-none select-none hover:bg-muted-foreground/30 focus-visible:bg-muted-foreground/30 max-lg:hidden"
+                            onPointerDown={e => {
+                                if (e.button !== 0 || !e.isPrimary) return;
+                                e.preventDefault();
+                                e.currentTarget.setPointerCapture(e.pointerId);
+                                drag.current = { pointer: e.pointerId, offset: width - e.clientX };
+                            }}
+                            onPointerMove={e => {
+                                if (drag.current?.pointer === e.pointerId) resize(e.clientX + drag.current.offset);
+                            }}
+                            onLostPointerCapture={() => { drag.current = null; }}
+                            onDoubleClick={() => setWidth(256)}
+                            onKeyDown={e => {
+                                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+                                e.preventDefault();
+                                resize(width + (e.key === 'ArrowLeft' ? -16 : 16));
+                            }}
+                        />
                     </aside>
                 )}
                 <main ref={main} className="page-scroll min-w-0 flex-1 overflow-y-auto">
                     <div className="mx-auto flex min-h-full w-full">
                         <div className="min-w-0 flex-1">
-                            <article
-                                className="note prose prose-neutral dark:prose-invert mx-auto max-w-[46rem] px-4 pt-6 pb-24 sm:px-8 sm:pt-10"
-                                onClick={event => {
-                                    const href = (event.target as HTMLElement).closest('a')?.getAttribute('href');
-                                    if (!href || !data?.note) return;
-                                    const target = resolve(tree, data.note.id, href);
-                                    if (target?.kind === 'note') { event.preventDefault(); setParams({ file: String(target.id) }); }
-                                    else if (/^https?:/i.test(href)) { event.preventDefault(); window.open(href, '_blank', 'noopener'); }
-                                }}
-                                dangerouslySetInnerHTML={{ __html: html }}
-                            />
+                            <div className="mx-auto max-w-[46rem] px-4 pt-6 sm:px-8 sm:pt-10">
+                                {data?.note && <NoteNavigation tree={tree} id={data.note.id} />}
+                                <article
+                                    className="note prose prose-neutral dark:prose-invert max-w-none pb-24"
+                                    onClick={event => {
+                                        const href = (event.target as HTMLElement).closest('a')?.getAttribute('href');
+                                        if (!href || !data?.note) return;
+                                        const target = resolve(tree, data.note.id, href);
+                                        if (target?.kind === 'note') { event.preventDefault(); setParams({ file: String(target.id) }); }
+                                        else if (/^https?:/i.test(href)) { event.preventDefault(); window.open(href, '_blank', 'noopener'); }
+                                    }}
+                                    dangerouslySetInnerHTML={{ __html: html }}
+                                />
+                            </div>
                         </div>
                         {headings.length >= 2 && <PageOutline headings={headings} />}
                     </div>

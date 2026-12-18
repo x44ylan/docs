@@ -957,6 +957,27 @@ try {
         await page.context().close();
     });
 
+    await check('browser: note navigation stays outside the editor and inside the shared vault', async () => {
+        const first = await mcp('create', { vaultId: vault.id, parentId: child.id, name: 'First', content: '# First' });
+        const last = await mcp('create', { vaultId: vault.id, parentId: child.id, name: 'Last', content: '# Last' });
+        const share = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
+        for (const path of [`/vaults/${vault.id}`, `/share/${share}`]) {
+            const { page } = await open({ width: 390, height: 844 });
+            await page.goto(`${base}${path}?file=${first.id}`);
+            const nav = page.getByRole('navigation', { name: 'Note navigation' });
+            await nav.waitFor();
+            assert.equal(await page.locator('.note nav').count(), 0);
+            assert.equal(await nav.getByText(/^Previous:/).count(), 0);
+            await nav.getByRole('link', { name: 'Next: Last' }).click();
+            await nav.getByRole('link', { name: 'Previous: First' }).waitFor();
+            assert.equal(new URL(page.url()).pathname, path);
+            assert.equal(new URL(page.url()).searchParams.get('file'), String(last.id));
+            await nav.getByRole('link', { name: 'Back to Child' }).click();
+            await nav.getByRole('link', { name: 'Back to Labs' }).waitFor();
+            await page.context().close();
+        }
+    });
+
     await check('browser: shared code uses vault colors in light and dark mode', async () => {
         const sample = 'const greeting = "<span>hello</span>";';
         const note = await mcp('create', { vaultId: vault.id, name: 'Code colors', content: ['```javascript', sample, '```'].join('\n') });
@@ -979,6 +1000,26 @@ try {
         await page.getByRole('button', { name: 'Light mode' }).waitFor();
         await context.close();
         await vaultPage.context().close();
+    });
+
+    await check('browser: shared Mermaid blocks render as read-only diagrams', async () => {
+        const note = await mcp('create', { vaultId: vault.id, name: 'Shared diagrams', content:
+            '# Shared diagrams\n\n```mermaid\nflowchart LR\n  A["Input"] --> B["Output"]\n```\n\nText between charts.\n\n```mermaid\nflowchart TD\n  C["Start"] --> D["Finish"]\n```\n' });
+        const link = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
+        const context = await browser!.newContext({ viewport: { width: 390, height: 844 } });
+        const page = await context.newPage();
+        await page.goto(`${base}/share/${link}?file=${note.id}`);
+        const frames = page.locator('article iframe[title="Mermaid preview"]');
+        await frames.first().contentFrame().locator('svg').waitFor({ timeout: 20_000 });
+        assert.equal(await page.locator('article pre code.language-mermaid').count(), 0);
+        await frames.last().scrollIntoViewIfNeeded();
+        await frames.last().contentFrame().locator('svg').waitFor({ timeout: 20_000 });
+        assert.equal(await frames.count(), 2);
+        assert.equal(await page.locator('article [contenteditable="true"]').count(), 0);
+        await page.getByRole('button', { name: 'Dark mode' }).click();
+        await frames.first().contentFrame().locator('svg').waitFor({ timeout: 20_000 });
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await context.close();
     });
 
     await check('browser: public contents tracks headings on desktop and phone', async () => {

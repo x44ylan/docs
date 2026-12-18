@@ -8,9 +8,9 @@ import type { User } from './auth.ts';
 export type Kind = 'note' | 'folder' | 'file';
 export type Node = {
     id: number; vault_id: number; parent_id: number | null; name: string; kind: Kind; ext: string | null;
-    updated_at: string; deleted_at: string | null;
+    reading_position: number | null; updated_at: string; deleted_at: string | null;
 };
-const columns = 'id, vault_id, parent_id, name, kind, ext, updated_at, deleted_at';
+const columns = 'id, vault_id, parent_id, name, kind, ext, updated_at, deleted_at, reading_position';
 
 export const node = (id: number) => get<Node>(`select ${columns} from nodes where id = ?`, id);
 
@@ -250,7 +250,7 @@ export function move(id: number, parentId: number | null) {
     return tx(() => {
         assertParent(current.vault_id, parentId, id);
         const name = freeName(current.vault_id, parentId, current.kind, current.name, id);
-        run(`update nodes set parent_id = ?, name = ?, updated_at = datetime('now') where id = ?`, parentId, name, id);
+        run(`update nodes set reading_position = case when parent_id is ? then reading_position end, parent_id = ?, name = ?, updated_at = datetime('now') where id = ?`, parentId, parentId, name, id);
         return node(id)!;
     });
 }
