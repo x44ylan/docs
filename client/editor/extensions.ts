@@ -462,6 +462,24 @@ const LightTable = (table: AnyExtension) =>
         },
     });
 
+const ListMarkerKeys = Extension.create({
+    name: 'listMarkerKeys',
+    // Handle the marker before the default list keymap can join adjacent items.
+    priority: 200,
+    addKeyboardShortcuts() {
+        const removeMarker = () => {
+            const { selection } = this.editor.state;
+            if (!this.editor.isEditable || !(selection instanceof TextSelection) || !selection.empty) return false;
+            const { $from } = selection;
+            if ($from.parentOffset !== 0 || $from.index(-1) !== 0) return false;
+            const item = $from.node(-1).type.name;
+            if (item !== 'listItem' && item !== 'taskItem') return false;
+            return this.editor.commands.liftListItem(item);
+        };
+        return { Backspace: removeMarker, Delete: removeMarker };
+    },
+});
+
 const TitleSlot = Extension.create({
     name: 'titleSlot',
     addProseMirrorPlugins() {
@@ -474,9 +492,17 @@ const TitleSlot = Extension.create({
                     const button = document.createElement('button');
                     button.type = 'button';
                     button.className = 'add-subheader';
-                    button.textContent = 'Add subheader';
+                    button.setAttribute('aria-label', 'Add subheader');
+                    let lastTap = -Infinity;
                     button.onmousedown = event => event.preventDefault();
-                    button.onclick = () => {
+                    button.onclick = event => {
+                        // Touch browsers can report both taps as single clicks. Keyboard activation has detail 0.
+                        if (event.detail === 1) {
+                            if (!(event instanceof PointerEvent) || event.pointerType !== 'touch') return;
+                            const elapsed = event.timeStamp - lastTap;
+                            lastTap = event.timeStamp;
+                            if (elapsed > 400) return;
+                        }
                         const { doc, schema, tr } = editor.state;
                         const pos = doc.firstChild!.nodeSize;
                         tr.insert(pos, schema.nodes.subheader.create());
@@ -519,6 +545,7 @@ export function editorExtensions(options: {
         LightTable(shared.find(e => e.name === 'table')!),
         starterKit({ heading: false }),
         AnchoredHeading,
+        ListMarkerKeys,
         TitleSlot,
         codeBlock(options.rehighlight),
         image(options.file),

@@ -957,6 +957,99 @@ try {
         await page.context().close();
     });
 
+    await check('browser: toolbar links can be added, edited and removed without losing the label', async () => {
+        for (const width of [1440, 390]) {
+            const item = await mcp('create', { vaultId: vault.id, name: `Links ${width}`, content: '# Links\n\nExample\n' });
+            const { page } = await open({ width, height: 800 });
+            await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+            await editorReady(page);
+            const paragraph = page.locator('.ProseMirror p');
+            await paragraph.click();
+            await page.keyboard.press('Home');
+            await page.keyboard.press('Shift+End');
+            await page.waitForFunction(() => getSelection()?.toString() === 'Example');
+            if (width < 1024) await page.getByRole('button', { name: 'Formatting', exact: true }).click();
+            const link = page.getByRole('toolbar').getByRole('button', { name: 'Link', exact: true });
+            const url = page.getByRole('textbox', { name: 'Link address' });
+            await link.click({ timeout: 3000 });
+            await url.fill('https://example.com/');
+            await url.press('Enter');
+            await paragraph.locator('a[href="https://example.com/"]').waitFor({ timeout: 3000 });
+            await link.click();
+            assert.equal(await url.inputValue(), 'https://example.com/');
+            await url.fill('https://example.com/updated');
+            await url.press('Enter');
+            await paragraph.locator('a[href="https://example.com/updated"]').waitFor({ timeout: 3000 });
+            await link.click();
+            await page.getByRole('button', { name: 'Remove link' }).click();
+            assert.equal(await paragraph.locator('a').count(), 0);
+            assert.equal(await paragraph.textContent(), 'Example');
+            await paragraph.click();
+            await page.keyboard.press('End');
+            await page.waitForFunction(() => getSelection()?.isCollapsed && getSelection()?.anchorOffset === 7, undefined, { timeout: 3000 });
+            await link.click();
+            await url.fill('https://example.org/');
+            await url.press('Enter');
+            await url.waitFor({ state: 'hidden', timeout: 3000 });
+            assert.equal(await paragraph.locator('a').textContent({ timeout: 3000 }), 'https://example.org/');
+            assert.equal(await paragraph.textContent(), 'Examplehttps://example.org/');
+            await page.context().close();
+        }
+    });
+
+    await check('browser: list markers can be deleted without merging items or losing text', async () => {
+        const content = '- Before\n- Bullet\n- After\n\n1. Numbered\n\n- [x] Checked\n';
+        const item = await mcp('create', { vaultId: vault.id, name: 'List editing', content });
+        const { page } = await open({ width: 900, height: 700 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+        await editorReady(page);
+        const doc = page.locator('.ProseMirror');
+        const caretAt = (text: string, offset: number) => page.waitForFunction(({ text, offset }) => {
+            const editor = document.querySelector<HTMLElement & { editor: import('@tiptap/core').Editor }>('.ProseMirror')?.editor;
+            const cursor = editor?.state.selection.$from;
+            return cursor?.parent.textContent === text && cursor.parentOffset === offset;
+        }, { text, offset }, { timeout: 3000 });
+        for (const [text, key] of [['Bullet', 'Backspace'], ['Numbered', 'Delete'], ['Checked', 'Backspace']]) {
+            await doc.locator('li p').filter({ hasText: text }).click();
+            await page.keyboard.press('Home');
+            await caretAt(text, 0);
+            await page.keyboard.press(key);
+            assert.ok((await doc.locator(':scope > p').allTextContents()).includes(text), `${key} on ${text}`);
+        }
+        assert.deepEqual(await doc.locator('li').allTextContents(), ['Before', 'After']);
+        await doc.getByText('After', { exact: true }).click();
+        await page.keyboard.press('End');
+        await caretAt('After', 5);
+        await page.keyboard.press('Backspace');
+        await caretAt('Afte', 4);
+        assert.deepEqual(await doc.locator('li').allTextContents(), ['Before', 'Afte']);
+        await page.context().close();
+    });
+
+    await check('browser: note margins place the caret and extend the subheader target', async () => {
+        for (const width of [1440, 390]) {
+            const item = await mcp('create', { vaultId: vault.id, name: `Margins ${width}`, content: '# Title\n\nFirst\n\nBody\n\n## Details\n' });
+            const { page } = await open({ width, height: 844 });
+            await page.goto(`${base}/vaults/${vault.id}?file=${item.id}&sidebar=closed`);
+            await editorReady(page);
+            const line = page.locator('.ProseMirror p').filter({ hasText: 'Body' });
+            const box = (await line.boundingBox())!;
+            const gap = width === 390 ? 8 : 120;
+            const y = box.y + box.height / 2;
+            await page.mouse.click(box.x - gap, y);
+            await page.keyboard.insertText('Left ');
+            assert.equal(await line.textContent(), 'Left Body');
+            await page.mouse.click(box.x + box.width + gap, y);
+            await page.keyboard.insertText(' Right');
+            assert.equal(await line.textContent(), 'Left Body Right');
+            const slot = (await page.getByRole('button', { name: 'Add subheader' }).boundingBox())!;
+            await page.mouse.dblclick(box.x + box.width + gap, slot.y + slot.height / 2);
+            await page.keyboard.insertText('Subtitle');
+            assert.equal(await page.locator('.note-subheader').textContent({ timeout: 3000 }), 'Subtitle');
+            await page.context().close();
+        }
+    });
+
     await check('browser: a title subheader persists, shares and clears independently of the body', async () => {
         const original = '# Sample\n\n## Details\n\nBody\n';
         const item = await mcp('create', { vaultId: vault.id, name: 'Sample', content: original });
@@ -965,7 +1058,11 @@ try {
         const url = `${base}/vaults/${vault.id}?file=${item.id}`;
         const text = 'AbC-123 · Introduction & overview';
         await page.goto(url);
-        await page.getByRole('button', { name: 'Add subheader' }).click();
+        const slot = page.getByRole('button', { name: 'Add subheader' });
+        await slot.click();
+        assert.equal(await slot.textContent(), '');
+        assert.equal(await page.locator('.ProseMirror .note-subheader').count(), 0);
+        await slot.dblclick();
         await page.locator('.ProseMirror .note-subheader').waitFor();
         await page.keyboard.insertText(text);
         await page.keyboard.press('Enter');
@@ -985,7 +1082,9 @@ try {
         await page.keyboard.press('Shift+End');
         await page.waitForFunction(expected => getSelection()?.toString() === expected, text);
         await page.keyboard.press('Backspace');
+        await page.waitForFunction(() => document.querySelector('.ProseMirror .note-subheader')?.textContent === '');
         await page.keyboard.press('Enter');
+        await slot.waitFor();
         for (let i = 0; i < 50 && (await mcp('read', { noteId: item.id })).content !== original; i++) await wait(100);
         assert.equal((await mcp('read', { noteId: item.id })).content, original);
         await page.context().close();
