@@ -1,23 +1,12 @@
 // Tree helpers shared by the sidebar, links and the command menu. Paths match
 // the server: a note's sub-notes live in a folder named after it.
 import type { TreeNode } from './api.ts';
+import { childrenByParent } from '../shared/tree.ts';
 
 export type Tree = { nodes: Map<number, TreeNode>; children: Map<number | null, TreeNode[]> };
 
-const rank = { folder: 0, note: 1, file: 2 };
 export function buildTree(list: TreeNode[]): Tree {
-    const nodes = new Map(list.map(node => [node.id, node]));
-    const children = new Map<number | null, TreeNode[]>();
-    for (const node of list) {
-        const siblings = children.get(node.parent_id) ?? [];
-        siblings.push(node);
-        children.set(node.parent_id, siblings);
-    }
-    // Always A-Z, folders first.
-    for (const siblings of children.values()) {
-        siblings.sort((a, b) => rank[a.kind] - rank[b.kind] || a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }));
-    }
-    return { nodes, children };
+    return { nodes: new Map(list.map(node => [node.id, node])), children: childrenByParent(list) };
 }
 
 export const fileName = (node: TreeNode) => (node.kind === 'note' ? `${node.name}.md` : node.kind === 'file' && node.ext ? `${node.name}.${node.ext}` : node.name);

@@ -416,10 +416,4 @@ export const pins = (user: User, vaultId?: number) =>
         user.id, vaultId ?? null, vaultId ?? null, user.id, user.id,
     );
 
-// The vault's main note shares its name and sits at the root.
-export const mainNote = (vaultId: number) =>
-    get<{ id: number }>(
-        `select n.id from nodes n join vaults v on v.id = n.vault_id
-         where n.vault_id = ? and n.parent_id is null and n.kind = 'note' and n.deleted_at is null and n.name = v.name collate nocase`,
-        vaultId,
-    )?.id ?? null;
+export { firstNote } from '../shared/tree.ts';

@@ -2,7 +2,7 @@
 import { clsx, type ClassValue } from 'clsx';
 import { Command as Cmdk } from 'cmdk';
 import { Dialog as D, DropdownMenu as M, Popover as P } from 'radix-ui';
-import { forwardRef, type ButtonHTMLAttributes, type ComponentProps, type InputHTMLAttributes, type ReactNode } from 'react';
+import { forwardRef, useState, type ButtonHTMLAttributes, type ComponentProps, type InputHTMLAttributes, type MouseEvent, type ReactNode } from 'react';
 import { twMerge } from 'tailwind-merge';
 
 export const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
@@ -40,6 +40,29 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
 
 export const Menu = M.Root;
 export const MenuTrigger = M.Trigger;
+// Anchor the same dropdown actions at the pointer, outside transformed tree rows.
+export function useContextMenu<T>() {
+    const [at, setAt] = useState<{ x: number; y: number; target: T; focus: Element | null }>();
+    const open = (event: MouseEvent, target: T) => {
+        if (event.defaultPrevented || (event.nativeEvent as PointerEvent).pointerType === 'touch' || !event.currentTarget.contains(event.target as Node)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setAt({ x: event.clientX, y: event.clientY, target, focus: document.activeElement });
+    };
+    const render = (items: (target: T) => ReactNode) => at && (
+        <Menu open onOpenChange={value => { if (!value) setAt(undefined); }}>
+            <MenuTrigger tabIndex={-1} aria-hidden className="pointer-events-none fixed size-0" style={{ left: at.x, top: at.y }} />
+            <MenuContent align="start" sideOffset={2} onCloseAutoFocus={event => {
+                event.preventDefault();
+                // Return focus to the editor unless an action opened a dialog.
+                if (document.activeElement === document.body && at.focus instanceof HTMLElement) at.focus.focus({ preventScroll: true });
+            }}>
+                {items(at.target)}
+            </MenuContent>
+        </Menu>
+    );
+    return { open, render };
+}
 export function MenuContent({ className, align = 'end', ...props }: ComponentProps<typeof M.Content>) {
     return (
         <M.Portal>
@@ -47,7 +70,7 @@ export function MenuContent({ className, align = 'end', ...props }: ComponentPro
                 align={align}
                 sideOffset={6}
                 collisionPadding={8}
-                className={cn('z-50 min-w-44 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=open]:fade-in-0', className)}
+                className={cn('z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-44 overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=open]:fade-in-0', className)}
                 {...props}
             />
         </M.Portal>

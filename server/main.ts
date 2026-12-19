@@ -45,7 +45,7 @@ app.get('/share/:token', async c => {
     }
     const vault = shared(c.req.param('token'));
     const nodes = notes.tree(vault.id).filter(n => n.kind !== 'file').map(({ id, parent_id, name, kind, reading_position }) => ({ id, parent_id, name, kind, reading_position }));
-    const requested = Number(c.req.query('file') ?? notes.mainNote(vault.id) ?? nodes.find(n => n.kind === 'note')?.id);
+    const requested = Number(c.req.query('file') ?? notes.firstNote(nodes));
     const note = nodes.find(n => n.id === requested && n.kind === 'note');
     return c.json({
         name: vault.name,

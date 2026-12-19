@@ -94,12 +94,13 @@ api.get('/vaults/:vault', c => {
     const user = c.get('user');
     const vault = get<{ id: number; name: string; owner_id: number; public: number; share_token: string | null }>(
         'select id, name, owner_id, public, share_token from vaults where id = ?', vaultId)!;
-    const main = notes.mainNote(vaultId);
+    const nodes = notes.tree(vaultId);
+    const main = notes.firstNote(nodes);
     return c.json({
         ...vault,
         main,
         user,
-        nodes: notes.tree(vaultId),
+        nodes,
         pins: notes.pins(user, vaultId).map(p => p.id),
         ...(c.req.query('open') !== undefined && main ? { open: noteJson(notes.liveNode(main), user) } : {}),
     });

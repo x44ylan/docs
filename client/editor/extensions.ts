@@ -1,18 +1,19 @@
 // Browser-only editor behaviour layered on the shared schema: code block
 // previews, `/` commands, `[[` note links, in-note find and heading anchors.
 // None of these change what is stored.
-import { Extension, Node as TiptapNode, type AnyExtension, type Editor, type Range } from '@tiptap/core';
+import { escapeForRegEx, Extension, Node as TiptapNode, type AnyExtension, type Editor, type Range } from '@tiptap/core';
 import { CodeBlockLowlight } from '@tiptap/extension-code-block-lowlight';
 import Heading from '@tiptap/extension-heading';
 import Image from '@tiptap/extension-image';
 import { Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import Suggestion, { type SuggestionProps } from '@tiptap/suggestion';
+import { yUndoPluginKey } from '@tiptap/y-tiptap';
 import { toast } from 'sonner';
 import { ApiError } from '../api.ts';
 import { imageFrame, resizeHandle } from './image.ts';
 import { extensions as shared, slug, starterKit } from '../../shared/schema.ts';
-import { createLazyLowlight } from './lowlight.ts';
+import { createLazyLowlight, lazyLanguages } from './lowlight.ts';
 import { preview } from './preview.ts';
 
 // Diagram previews (and Mermaid's 3 MB library) load only when a diagram
@@ -41,13 +42,25 @@ function mountPreview(element: HTMLElement): Mounted {
 
 const previewable = (language?: string | null) => ['html', 'mermaid', 'archify'].includes((language ?? '').toLowerCase());
 
-// Code blocks: language label, copy, and Preview/Code for html, mermaid and archify.
+const languageNames = new Map(Object.entries({
+    archify: 'Archify', cpp: 'C++', csharp: 'C#', css: 'CSS', graphql: 'GraphQL', html: 'HTML', ini: 'INI',
+    javascript: 'JavaScript', json: 'JSON', mermaid: 'Mermaid', objectivec: 'Objective-C', php: 'PHP',
+    'php-template': 'PHP template', plaintext: 'Plain text', 'python-repl': 'Python REPL', scss: 'SCSS',
+    sql: 'SQL', typescript: 'TypeScript', vbnet: 'VB.NET', wasm: 'WebAssembly', xml: 'XML', yaml: 'YAML',
+}));
+const languageName = (id: string) => languageNames.get(id) ?? id.charAt(0).toUpperCase() + id.slice(1);
+
+// Code blocks: language picker, copy, and Preview/Code for html, mermaid and archify.
 function codeBlock(onHighlight: () => void) {
+    const lowlight = createLazyLowlight(onHighlight);
+    const languages = [...lowlight.listLanguages(), ...Object.keys(lazyLanguages), 'html', 'mermaid', 'archify']
+        .filter(id => id !== 'plaintext').sort((a, b) => languageName(a).localeCompare(languageName(b)));
     return CodeBlockLowlight.extend({
         addNodeView() {
             return ({ node, editor, getPos }) => {
                 let current = node;
-                let showing = ['mermaid', 'archify'].includes(node.attrs.language);
+                // A freshly typed fence needs an editable source before it can be previewed.
+                let showing = !!node.textContent && ['mermaid', 'archify'].includes(node.attrs.language);
                 let frame: HTMLIFrameElement | undefined;
                 let preview$: ReturnType<typeof mountPreview> | undefined;
                 let holder: HTMLDivElement | undefined;
@@ -58,8 +71,28 @@ function codeBlock(onHighlight: () => void) {
                 pre.className = 'overflow-x-auto rounded-lg px-4 py-3 text-sm';
                 const header = document.createElement('div');
                 header.contentEditable = 'false';
-                header.className = 'mb-2 flex items-center justify-between gap-2 font-sans text-xs text-muted-foreground print:hidden';
+                header.className = 'sticky left-0 mb-2 flex items-center justify-between gap-2 font-sans text-xs text-muted-foreground print:hidden';
                 const label = document.createElement('span');
+                label.className = 'min-w-0 truncate';
+                const picker = document.createElement('select');
+                picker.className = 'code-language h-7 min-w-0 cursor-pointer rounded-md bg-transparent px-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring';
+                picker.setAttribute('aria-label', 'Code language');
+                picker.add(new Option('Plain text', ''));
+                for (const id of languages) picker.add(new Option(languageName(id), id));
+                picker.onchange = () => {
+                    if (editor.isDestroyed || !editor.isEditable) return;
+                    const pos = getPos();
+                    if (pos === undefined) return;
+                    const { tr, selection } = editor.state;
+                    const block = tr.doc.nodeAt(pos);
+                    if (block?.type !== current.type) return;
+                    tr.setNodeMarkup(pos, undefined, { ...block.attrs, language: picker.value || null });
+                    if (selection.$from.parent !== block || !selection.$from.sameParent(selection.$to)) {
+                        tr.setSelection(TextSelection.create(tr.doc, pos + 1));
+                    }
+                    editor.view.dispatch(tr);
+                    editor.view.focus();
+                };
                 const actions = document.createElement('div');
                 actions.className = 'flex items-center gap-1';
                 const toggle = document.createElement('button');
@@ -78,7 +111,7 @@ function codeBlock(onHighlight: () => void) {
                     setTimeout(() => { copy.textContent = 'Copy'; }, 1200);
                 };
                 actions.append(toggle, copy);
-                header.append(label, actions);
+                header.append(picker, label, actions);
                 const code = document.createElement('code');
                 code.style.display = 'block';
                 pre.append(header, code);
@@ -89,7 +122,13 @@ function codeBlock(onHighlight: () => void) {
                     const language = (current.attrs.language || 'text').toLowerCase();
                     const can = previewable(language);
                     if (!can) showing = false;
-                    label.textContent = language === 'plaintext' ? 'text' : language;
+                    const selected = language === 'text' || language === 'plaintext' ? '' : language;
+                    // Preserve aliases and custom fences imported from Markdown.
+                    if (picker.value !== selected) {
+                        picker.value = selected;
+                        if (picker.selectedIndex < 0) picker.add(new Option(language, selected, false, true));
+                    }
+                    label.textContent = languageName(selected || 'plaintext');
                     code.className = `language-${language}`;
                     toggle.hidden = !can;
                     toggle.textContent = showing ? 'Code' : 'Preview';
@@ -139,10 +178,11 @@ function codeBlock(onHighlight: () => void) {
                     contentDOM: code,
                     update(updated) {
                         if (updated.type !== current.type) return false;
-                        const changed = updated.textContent !== current.textContent || updated.attrs.language !== current.attrs.language;
-                        if (updated.attrs.language !== current.attrs.language) showing = ['mermaid', 'archify'].includes(updated.attrs.language);
+                        const languageChanged = updated.attrs.language !== current.attrs.language;
+                        const textChanged = updated.textContent !== current.textContent;
                         current = updated;
-                        if (changed) timer = setTimeout(render, 150);
+                        if (languageChanged) { showing = false; render(); }
+                        else if (textChanged && showing) { clearTimeout(timer); timer = setTimeout(render, 150); }
                         return true;
                     },
                     stopEvent: event => header.contains(event.target as Node) || event.target === frame || !!holder?.contains(event.target as Node),
@@ -154,7 +194,7 @@ function codeBlock(onHighlight: () => void) {
                 };
             };
         },
-    }).configure({ lowlight: createLazyLowlight(onHighlight), defaultLanguage: null });
+    }).configure({ lowlight, defaultLanguage: null });
 }
 
 // Images and attachments resolve through the API relative to the note.
@@ -254,7 +294,29 @@ export type NoteLink = { id: number; name: string; path: string; href: string };
 
 // --- Find in note ----------------------------------------------------------
 
-export const findKey = new PluginKey<{ query: string; index: number; matches: { from: number; to: number }[] }>('find');
+export const findKey = new PluginKey<{ query: string; index: number; matches: Range[] }>('find');
+
+export function replaceMatches(editor: Editor, text: string, all: boolean) {
+    if (editor.isDestroyed || !editor.isEditable) return;
+    const state = editor.state;
+    const { matches, index } = findKey.getState(state)!;
+    if (!matches.length) return;
+    // Work backwards so every range still refers to the original text and marks.
+    const tr = state.tr;
+    const targets = all ? matches : [matches[index]];
+    for (let i = targets.length - 1; i >= 0; i--) {
+        const { from, to } = targets[i];
+        if (text) tr.replaceWith(from, to, state.schema.text(text, state.doc.nodeAt(from)?.marks));
+        else tr.delete(from, to);
+    }
+    tr.setMeta(findKey, all ? { index: 0 } : { after: matches[index].from + text.length });
+    // Keep each command separate from nearby typing in collaborative undo.
+    const undo = yUndoPluginKey.getState(state)?.undoManager;
+    undo?.stopCapturing();
+    editor.view.dispatch(tr);
+    undo?.stopCapturing();
+}
+
 const Find = Extension.create({
     name: 'find',
     addProseMirrorPlugins() {
@@ -262,23 +324,27 @@ const Find = Extension.create({
             new Plugin({
                 key: findKey,
                 state: {
-                    init: () => ({ query: '', index: 0, matches: [] as { from: number; to: number }[] }),
+                    init: () => ({ query: '', index: 0, matches: [] as Range[] }),
                     apply(tr, value) {
-                        const meta = tr.getMeta(findKey) as { query?: string; index?: number } | undefined;
-                        if (!meta && !tr.docChanged) return value;
+                        const meta = tr.getMeta(findKey) as { query?: string; index?: number; after?: number } | undefined;
+                        if (!meta && (!tr.docChanged || !value.query)) return value;
+                        if (!tr.docChanged && meta?.index !== undefined && meta.query === undefined) return { ...value, index: meta.index };
                         const query = meta?.query ?? value.query;
-                        const matches: { from: number; to: number }[] = [];
+                        const matches: Range[] = [];
                         if (query) {
-                            const needle = query.toLowerCase();
+                            // Case conversion can change string length. Use offsets in the original text.
+                            const needle = new RegExp(escapeForRegEx(query), 'gi');
                             tr.doc.descendants((node, pos) => {
                                 if (!node.isText) return;
-                                const text = node.text!.toLowerCase();
-                                for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length)) {
-                                    matches.push({ from: pos + i, to: pos + i + needle.length });
+                                for (const match of node.text!.matchAll(needle)) {
+                                    const from = pos + match.index;
+                                    matches.push({ from, to: from + match[0].length });
                                 }
                             });
                         }
-                        const index = matches.length ? Math.min(meta?.index ?? value.index, matches.length - 1) : 0;
+                        const after = meta?.after;
+                        const index = after === undefined ? Math.max(0, Math.min(meta?.index ?? value.index, matches.length - 1))
+                            : Math.max(0, matches.findIndex(match => match.from >= after));
                         return { query, index, matches };
                     },
                 },
@@ -502,9 +568,9 @@ const LightTable = (table: AnyExtension) =>
         },
     });
 
-const ListMarkerKeys = Extension.create({
-    name: 'listMarkerKeys',
-    // Handle the marker before the default list keymap can join adjacent items.
+const MarkdownKeys = Extension.create({
+    name: 'markdownKeys',
+    // Handle standalone fences and list markers before the default split/join keymaps.
     priority: 200,
     addKeyboardShortcuts() {
         const removeMarker = () => {
@@ -516,7 +582,23 @@ const ListMarkerKeys = Extension.create({
             if (item !== 'listItem' && item !== 'taskItem') return false;
             return this.editor.commands.liftListItem(item);
         };
-        return { Backspace: removeMarker, Delete: removeMarker };
+        const startCode = () => {
+            const { selection, schema, tr } = this.editor.state;
+            const { $from, empty } = selection;
+            if (!this.editor.isEditable || !empty || $from.parent.type !== schema.nodes.paragraph || $from.parentOffset !== $from.parent.content.size) return false;
+            const match = /^```([\w.+#-]*)$/.exec($from.parent.textContent);
+            if (!match || match[0].length !== $from.parentOffset || !$from.node(-1).canReplaceWith($from.index(-1), $from.indexAfter(-1), schema.nodes.codeBlock)) return false;
+            const start = $from.start();
+            tr.delete(start, $from.pos).setBlockType(start, start, schema.nodes.codeBlock, { language: match[1].toLowerCase() || null });
+            this.editor.view.dispatch(tr.scrollIntoView());
+            return true;
+        };
+        const selectCode = () => {
+            const { $from, $to } = this.editor.state.selection;
+            if ($from.parent.type.name !== 'codeBlock' || !$from.sameParent($to)) return false;
+            return this.editor.commands.setTextSelection({ from: $from.start(), to: $from.end() });
+        };
+        return { Backspace: removeMarker, Delete: removeMarker, Enter: startCode, 'Mod-a': selectCode };
     },
 });
 
@@ -585,7 +667,7 @@ export function editorExtensions(options: {
         LightTable(shared.find(e => e.name === 'table')!),
         starterKit({ heading: false }),
         AnchoredHeading,
-        ListMarkerKeys,
+        MarkdownKeys,
         TitleSlot,
         codeBlock(options.rehighlight),
         image(options.file),

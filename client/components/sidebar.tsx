@@ -5,7 +5,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { useMemo, useRef, useState } from 'react';
 import type { TreeNode } from '../api.ts';
 import { fileName, isImageFile, isInside, type Tree } from '../tree.ts';
-import { cn, IconButton, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../ui.tsx';
+import { cn, IconButton, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, useContextMenu } from '../ui.tsx';
 
 export type TreeActions = {
     open: (node: TreeNode) => void;
@@ -58,25 +58,39 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
     };
     const pinned = pins.map(id => tree.nodes.get(id)).filter((n): n is TreeNode => !!n && visible(n));
     const canDrop = (target: number | null) => drag && drag.id !== target && (target === null || (!isInside(tree, target, drag.id) && tree.nodes.get(target)?.kind !== 'file'));
+    const context = useContextMenu<TreeNode | null>();
+    const vaultItems = <>
+        <MenuItem onSelect={() => actions.create(null, 'note')}><IconPlus />New note</MenuItem>
+        <MenuItem onSelect={() => actions.create(null, 'folder')}><IconFolderPlus />New folder</MenuItem>
+        <MenuSeparator />
+        <MenuItem onSelect={actions.trash}><IconTrash />Trash</MenuItem>
+    </>;
+    const nodeItems = (node: TreeNode) => {
+        const isPinned = pins.includes(node.id);
+        return <>
+            {node.kind !== 'file' && <MenuItem onSelect={() => { setOpen(prev => new Set(prev).add(node.id)); actions.create(node.id, 'note'); }}><IconFilePlus />{node.kind === 'note' ? 'New sub-note' : 'New note'}</MenuItem>}
+            {node.kind === 'folder' && <MenuItem onSelect={() => actions.create(node.id, 'folder')}><IconFolderPlus />New folder</MenuItem>}
+            {node.kind === 'note' && <MenuItem onSelect={() => actions.pin(node, !isPinned)}>{isPinned ? <IconPinnedOff /> : <IconPin />}{isPinned ? 'Unpin' : 'Pin'}</MenuItem>}
+            <MenuItem onSelect={() => actions.rename(node)}><IconPencil />Rename</MenuItem>
+            <MenuSeparator />
+            <MenuItem destructive onSelect={() => actions.remove(node)}><IconTrash />Delete</MenuItem>
+        </>;
+    };
 
     return (
-        <nav aria-label="Notes" className="flex h-full min-h-0 flex-col">
+        <nav aria-label="Notes" className="flex h-full min-h-0 flex-col" onContextMenu={event => context.open(event, null)}>
+            {context.render(node => node ? nodeItems(node) : vaultItems)}
             <div className="flex h-12 shrink-0 items-center gap-1 pr-1 pl-3">
                 <h2 className="min-w-0 flex-1 truncate text-sm font-semibold" title={name}>{name}</h2>
                 <Menu>
                     <MenuTrigger asChild><IconButton label="Vault menu"><IconDots /></IconButton></MenuTrigger>
-                    <MenuContent>
-                        <MenuItem onSelect={() => actions.create(null, 'note')}><IconPlus />New note</MenuItem>
-                        <MenuItem onSelect={() => actions.create(null, 'folder')}><IconFolderPlus />New folder</MenuItem>
-                        <MenuSeparator />
-                        <MenuItem onSelect={actions.trash}><IconTrash />Trash</MenuItem>
-                    </MenuContent>
+                    <MenuContent>{vaultItems}</MenuContent>
                 </Menu>
             </div>
             {!!pinned.length && (
                 <ul aria-label="Pinned" className="mb-1 border-b px-2 pb-1">
                     {pinned.map(node => (
-                        <li key={node.id}>
+                        <li key={node.id} onContextMenu={event => context.open(event, node)}>
                             <button type="button" onPointerEnter={() => actions.warm(node)} onPointerDown={() => actions.warm(node)} onClick={() => actions.open(node)} className={cn('flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 text-left text-sm text-muted-foreground hover:bg-accent hover:text-foreground sm:min-h-8', selected === node.id && 'text-foreground')}>
                                 <IconPin className="size-3.5 shrink-0" /><span className="truncate">{node.name}</span>
                             </button>
@@ -95,7 +109,6 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
                         const { node, depth } = rows[item.index];
                         const kids = tree.children.get(node.id)?.some(visible);
                         const isOpen = expanded.has(node.id);
-                        const isPinned = pins.includes(node.id);
                         return (
                             <div
                                 key={node.id}
@@ -103,6 +116,7 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
                                 aria-expanded={kids ? isOpen : undefined}
                                 aria-selected={selected === node.id}
                                 data-node={node.id}
+                                onContextMenu={event => context.open(event, node)}
                                 draggable
                                 onDragStart={event => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', String(node.id)); setDrag({ id: node.id, over: null }); }}
                                 onDragEnd={() => setDrag(null)}
@@ -140,14 +154,7 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
                                             <IconDots className="size-3.5" />
                                         </button>
                                     </MenuTrigger>
-                                    <MenuContent>
-                                        {node.kind !== 'file' && <MenuItem onSelect={() => { setOpen(prev => new Set(prev).add(node.id)); actions.create(node.id, 'note'); }}><IconFilePlus />{node.kind === 'note' ? 'New sub-note' : 'New note'}</MenuItem>}
-                                        {node.kind === 'folder' && <MenuItem onSelect={() => actions.create(node.id, 'folder')}><IconFolderPlus />New folder</MenuItem>}
-                                        {node.kind === 'note' && <MenuItem onSelect={() => actions.pin(node, !isPinned)}>{isPinned ? <IconPinnedOff /> : <IconPin />}{isPinned ? 'Unpin' : 'Pin'}</MenuItem>}
-                                        <MenuItem onSelect={() => actions.rename(node)}><IconPencil />Rename</MenuItem>
-                                        <MenuSeparator />
-                                        <MenuItem destructive onSelect={() => actions.remove(node)}><IconTrash />Delete</MenuItem>
-                                    </MenuContent>
+                                    <MenuContent>{nodeItems(node)}</MenuContent>
                                 </Menu>
                             </div>
                         );

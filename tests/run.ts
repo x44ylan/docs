@@ -763,6 +763,168 @@ try {
         await page.context().close();
     });
 
+    await check('browser: shortcuts: right-click targets the clicked note, page and vault', async () => {
+        const { page, errors } = await open({ width: 1280, height: 800 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${main}`);
+        await editorReady(page);
+        const menu = page.getByRole('menu');
+        const action = (name: string) => menu.getByRole('menuitem', { name, exact: true });
+        await page.locator(`[data-node="${child.id}"]`).click({ button: 'right' });
+        await action('Rename').click({ timeout: 2000 });
+        assert.equal(await page.getByRole('dialog').getByRole('textbox').inputValue(), 'Child');
+        assert.equal(new URL(page.url()).searchParams.get('file'), String(main));
+        await page.keyboard.press('Escape');
+        const editor = page.locator('.ProseMirror[contenteditable=true]');
+        await editor.focus();
+        await editor.click({ button: 'right' });
+        await action('History').waitFor({ timeout: 2000 });
+        await page.keyboard.press('Escape');
+        await menu.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => document.activeElement?.classList.contains('ProseMirror'), undefined, { timeout: 1500 });
+        await page.getByRole('navigation', { name: 'Notes', exact: true }).click({ button: 'right', position: { x: 3, y: 700 } });
+        await action('New folder').waitFor({ timeout: 2000 });
+        const box = (await menu.boundingBox())!;
+        assert.ok(box.x < 20 && box.y + box.height <= 800, 'menu should open by the pointer and fit on-screen');
+        await page.keyboard.press('Escape');
+        await page.getByRole('button', { name: 'More', exact: true }).click();
+        await action('History').waitFor({ timeout: 2000 });
+        await page.goto(base);
+        await page.locator(`a[href="/vaults/${vault.id}"]`).click({ button: 'right' });
+        await action('Export').waitFor({ timeout: 2000 });
+        await action('Rename').click();
+        assert.equal(await page.getByRole('dialog').getByRole('textbox').inputValue(), 'Labs');
+        assert.deepEqual(errors, []);
+    });
+
+    await check('browser: shortcuts: three backticks and Enter create an editable code block', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Fences', content: 'Intro\n' });
+        const { page, errors } = await open({ width: 1280, height: 800 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+        await editorReady(page);
+        const editor = page.locator('.ProseMirror[contenteditable=true]');
+        await editor.locator('p').click();
+        await page.keyboard.press('End');
+        await page.keyboard.type(' ```');
+        await page.keyboard.press('Enter');
+        assert.equal(await editor.locator('pre').count(), 0);
+        for (const language of ['', 'js', 'c++', 'mermaid']) {
+            await page.keyboard.type('```' + language);
+            await page.keyboard.press('Enter');
+            const code = editor.locator('pre code').last();
+            await code.waitFor({ timeout: 2000 });
+            assert.equal(await code.getAttribute('class'), `language-${language || 'text'}`);
+            const text = language === 'mermaid' ? 'graph TD' : 'first';
+            await page.keyboard.type(text);
+            await page.keyboard.press('Enter');
+            await page.keyboard.type('  A --> B');
+            assert.equal(await code.textContent(), text + '\n  A --> B');
+            await page.keyboard.press('Control+Enter');
+        }
+        assert.equal(await editor.locator('pre').count(), 4);
+        await page.getByRole('button', { name: 'Preview mermaid' }).click({ timeout: 2000 });
+        await page.frameLocator('iframe[title="Mermaid preview"]').locator('svg').waitFor({ timeout: 15000 });
+        assert.deepEqual(errors, []);
+    });
+
+    // Selecting twice or replacing an empty block must never overwrite adjacent content.
+    await check('browser: code blocks: select all stays inside the active block', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Select code', content: 'Before\n\n```js\nconst x = 1;\n  run(x);\n```\n\n```\nother\n```\n\nAfter\n' });
+        const { page, errors } = await open({ width: 1280, height: 800 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+        await editorReady(page);
+        const editor = page.locator('.ProseMirror[contenteditable=true]');
+        const code = editor.locator('pre code');
+        await code.first().click();
+        for (let i = 0; i < 2; i++) {
+            await page.keyboard.press('ControlOrMeta+a');
+            assert.equal(await page.evaluate(() => getSelection()?.toString()), 'const x = 1;\n  run(x);');
+        }
+        await page.keyboard.press('Backspace');
+        await page.keyboard.press('ControlOrMeta+a');
+        await page.keyboard.type('replacement');
+        assert.deepEqual(await code.allTextContents(), ['replacement', 'other']);
+        assert.deepEqual(await editor.locator('p').allTextContents(), ['Before', 'After']);
+        await editor.locator('p').last().click();
+        await page.waitForFunction(() => {
+            const view = document.querySelector<HTMLElement & { editor: import('@tiptap/core').Editor }>('.ProseMirror');
+            return view?.editor.state.selection.$from.parent.textContent === 'After';
+        }, undefined, { timeout: 2000 });
+        await page.keyboard.press('ControlOrMeta+a');
+        assert.match(await page.evaluate(() => getSelection()?.toString() ?? ''), /Before[\s\S]*After/);
+        assert.deepEqual(errors, []);
+    });
+
+    // The picker must use the header's block, not an old caret position or a sibling.
+    await check('browser: code blocks: language selection persists and respects read mode', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Language picker', content: 'Before\n\n```js\nkeep()\n```\n\n```\nprint(42)\n```\n\nAfter\n' });
+        const { page, errors } = await open({ width: 390, height: 844 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+        await editorReady(page);
+        const picker = page.getByRole('combobox', { name: 'Code language' });
+        assert.equal(await picker.count(), 2);
+        await page.locator('.ProseMirror pre code').first().click();
+        await picker.last().selectOption({ label: 'Python' });
+        await page.locator('.ProseMirror pre code.language-python').waitFor({ timeout: 2500 });
+        assert.deepEqual(await page.locator('.ProseMirror pre code').allTextContents(), ['keep()', 'print(42)']);
+        const expected = '```js\nkeep()\n```\n\n```python\nprint(42)\n```';
+        for (let i = 0; i < 50 && !(await mcp('read', { noteId: item.id })).content.includes(expected); i++) await wait(100);
+        assert.ok((await mcp('read', { noteId: item.id })).content.includes(expected));
+        await page.reload();
+        await editorReady(page);
+        assert.equal(await picker.last().inputValue(), 'python');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await page.getByRole('button', { name: 'Read', exact: true }).click();
+        await picker.first().waitFor({ state: 'hidden', timeout: 2000 });
+        await page.getByRole('button', { name: 'Edit', exact: true }).click();
+        await picker.last().selectOption({ label: 'Mermaid' });
+        await page.getByRole('button', { name: 'Preview mermaid' }).waitFor({ timeout: 2000 });
+        assert.deepEqual(errors, []);
+    });
+
+    await check('browser: find and replace edits the selected match, then all in one undo', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Replace text', content: 'İ red. redx **Red.**\n\n[red.](https://example.org/)\n' });
+        const { page, errors } = await open({ width: 1280, height: 800 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+        await editorReady(page);
+        const editor = page.locator('.ProseMirror[contenteditable=true]');
+        const find = page.getByRole('searchbox', { name: 'Find in note' });
+        const replacement = page.getByRole('textbox', { name: 'Replace with' });
+        const button = (name: string) => page.getByRole('button', { name, exact: true });
+        await page.keyboard.press('ControlOrMeta+f');
+        await find.fill('red.');
+        await find.press('Enter');
+        await button('Show replace').click({ timeout: 2000 });
+        await replacement.fill('red.one');
+        await replacement.press('Enter');
+        assert.equal(await editor.locator('strong').textContent(), 'red.one');
+        assert.equal(await editor.locator('a .find-current').textContent(), 'red.');
+        await page.setViewportSize({ width: 360, height: 800 });
+        await replacement.fill('$1');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await page.screenshot({ path: `${artifacts}/replace-phone.png` });
+        await button('Replace all').click();
+        assert.deepEqual(await editor.locator('p').allTextContents(), ['İ $1 redx $1one', '$1']);
+        assert.equal(await editor.locator('a').getAttribute('href'), 'https://example.org/');
+        assert.ok(await button('Replace all').isDisabled());
+        await replacement.press('Escape');
+        await editor.locator('p').first().click();
+        await page.keyboard.press('ControlOrMeta+z');
+        assert.deepEqual(await editor.locator('p').allTextContents(), ['İ red. redx red.one', 'red.']);
+        await page.keyboard.press('ControlOrMeta+f');
+        await find.fill('redx');
+        await button('Show replace').click();
+        await button('Replace').click();
+        assert.equal(await editor.locator('p').first().textContent(), 'İ red.  red.one');
+        await button('Close find in note').click();
+        await button('Read').click();
+        await page.keyboard.press('ControlOrMeta+f');
+        await find.fill('red.');
+        assert.equal(await editor.count(), 0);
+        assert.equal(await page.locator('.find-match').count(), 3);
+        assert.equal(await button('Show replace').count(), 0);
+        assert.deepEqual(errors, []);
+    });
+
     await check('browser: / commands, [[ note links, find, contents, pin, copy as Markdown', async () => {
         const { page, errors } = await open({ width: 1440, height: 900 });
         await page.goto(`${base}/vaults/${vault.id}?file=${main}`);
@@ -925,7 +1087,42 @@ try {
         }
     });
 
+    // A matching vault name, numeric titles, folders and trash must not override sidebar order.
+    await check('browser: vault opens the first listed note and respects explicit links', async () => {
+        const box = (await call('POST', '/vaults', { name: 'Zebra' })).data;
+        const path = `/vaults/${box.id}`;
+        const original = (await call('GET', path)).data.main;
+        const folder = (await call('POST', `${path}/nodes`, { name: 'Archive', kind: 'folder' })).data;
+        const nested = await mcp('create', { vaultId: box.id, name: 'A', parentId: folder.id, content: 'Nested' });
+        const tenth = await mcp('create', { vaultId: box.id, name: 'Page 10', content: 'Tenth' });
+        const second = await mcp('create', { vaultId: box.id, name: 'Page 2', content: 'Second' });
+        const share = (await call('PATCH', `${path}/share`, { link: true })).data.share_token;
+        const opening = async () => (await call('GET', `${path}?open`)).data;
+        const shared = async () => (await fetch(`${base}/share/${share}`, { headers: { accept: 'application/json' } })).json();
+        assert.equal((await opening()).open?.id, second.id);
+        assert.equal((await shared()).note.id, second.id);
+        const { page, errors } = await open({ width: 1440, height: 900 });
+        await page.goto(`${base}${path}`);
+        await editorReady(page);
+        assert.equal(new URL(page.url()).searchParams.get('file'), String(second.id));
+        await page.goto(`${base}${path}?file=${tenth.id}`);
+        await editorReady(page);
+        assert.equal(await page.title(), 'Page 10');
+        await call('PATCH', path, { name: 'Renamed vault' });
+        await call('DELETE', `${path}/nodes/${second.id}`);
+        assert.equal((await opening()).main, tenth.id);
+        await call('DELETE', `${path}/nodes/${original}`);
+        await call('DELETE', `${path}/nodes/${tenth.id}`);
+        await page.waitForURL(`**file=${nested.id}`, { timeout: 5000 });
+        assert.equal((await shared()).note.id, nested.id);
+        await call('DELETE', `${path}/nodes/${folder.id}`);
+        assert.equal((await opening()).main, null);
+        await page.getByText('Select a note', { exact: true }).waitFor({ timeout: 5000 });
+        assert.deepEqual(errors, []);
+    });
+
     await check('browser: switch vault from More on desktop and phone', async () => {
+        const first = (await call('GET', `/vaults/${vault.id}`)).data.main;
         const other = (await call('POST', '/vaults', { name: 'Notebook' })).data;
         const otherMain = (await call('GET', `/vaults/${other.id}`)).data.main;
         const hidden = (await call('POST', '/vaults', { name: 'Hidden notebook' }, sam)).data;
@@ -955,7 +1152,7 @@ try {
             await page.getByRole('button', { name: 'More', exact: true }).click();
             await page.getByRole('menuitem', { name: 'Switch vault', exact: true }).click();
             await dialog.getByRole('option', { name: 'Labs', exact: true }).click();
-            await page.waitForURL(`**/vaults/${vault.id}?file=${main}`);
+            await page.waitForURL(`**/vaults/${vault.id}?file=${first}`);
             await editorReady(page);
             assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
             assert.deepEqual(errors, []);
@@ -968,13 +1165,14 @@ try {
         await page.getByRole('button', { name: 'More', exact: true }).click();
         await page.getByRole('menuitem', { name: 'Switch vault', exact: true }).click();
         await page.getByRole('dialog', { name: 'Switch vault' }).getByRole('option', { name: 'Labs', exact: true }).click();
-        await page.waitForURL(`**/vaults/${vault.id}?file=${main}`);
+        await page.waitForURL(`**/vaults/${vault.id}?file=${first}`);
         await page.context().close();
         await call('DELETE', `/vaults/${other.id}`);
         await call('DELETE', `/vaults/${hidden.id}`, undefined, sam);
     });
 
     await check('browser: breadcrumb walks back up: note, parent, vault, home', async () => {
+        const first = (await call('GET', `/vaults/${vault.id}?open`)).data.open;
         const leaf = (await call('POST', `/vaults/${vault.id}/nodes`, { name: 'Leaf', parent_id: child.id })).data;
         const { page, errors } = await open({ width: 1440, height: 900 }, alex);
         await page.goto(`${base}/vaults/${vault.id}?file=${leaf.id}`);
@@ -987,9 +1185,9 @@ try {
         await page.waitForURL(`**file=${child.id}`);
         await page.waitForFunction(() => document.title === 'Child');
         await crumbs.getByRole('button', { name: 'Labs' }).click();
-        await page.waitForURL(`**file=${main}`);
-        await page.waitForFunction(() => document.title === 'Labs');
-        await page.waitForFunction(() => document.querySelector('nav[aria-label="Breadcrumb"]')?.textContent?.trim() === 'Labs');
+        await page.waitForURL(`**file=${first.id}`);
+        await page.waitForFunction(name => document.title === name, first.name);
+        await crumbs.getByText(first.name, { exact: true }).waitFor();
         await page.getByRole('link', { name: 'Docs home' }).click();
         await page.getByRole('region', { name: 'Vaults' }).waitFor();
         await page.setViewportSize({ width: 390, height: 844 });
@@ -1430,7 +1628,7 @@ try {
         const token$ = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
         const context = await browser!.newContext({ viewport: { width: 390, height: 844 } });
         const page = await context.newPage();
-        await page.goto(`${base}/share/${token$}`);
+        await page.goto(`${base}/share/${token$}?file=${main}`);
         await page.locator('article a', { hasText: 'Child' }).first().waitFor();
         assert.equal(await page.locator('[contenteditable="true"]').count(), 0);
         await page.screenshot({ path: `${artifacts}/share-390.png` });

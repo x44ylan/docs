@@ -1,13 +1,13 @@
 // Dialogs and popovers used by the vault page: sharing, history, trash,
 // table of contents and in-note find.
-import { IconLink, IconLinkOff, IconRestore, IconTrash, IconX, IconChevronUp, IconChevronDown } from '@tabler/icons-react';
-import type { Editor } from '@tiptap/react';
+import { IconLink, IconLinkOff, IconReplace, IconRestore, IconTrash, IconX, IconChevronUp, IconChevronDown } from '@tabler/icons-react';
+import { useEditorState, type Editor } from '@tiptap/react';
 import { diffLines } from 'diff';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { slug } from '../../shared/schema.ts';
 import { api, type User } from '../api.ts';
-import { findKey } from '../editor/extensions.ts';
+import { findKey, replaceMatches } from '../editor/extensions.ts';
 import type { Heading } from './contents.tsx';
 import { BarSearch } from './header.tsx';
 import { useSearch } from './use-search.ts';
@@ -179,34 +179,52 @@ export function headingsOf(editor: Editor | null): Heading[] {
 
 // --- Find in note ----------------------------------------------------------
 
-export function FindBar({ editor, onClose }: { editor: Editor | null; onClose: () => void }) {
-    const [query, setQuery] = useState('');
-    const [, tick] = useState(0);
+export function FindBar({ editor, onClose }: { editor: Editor; onClose: () => void }) {
+    const [expanded, setExpanded] = useState(false);
+    const [replacement, setReplacement] = useState('');
     const input = useRef<HTMLInputElement>(null);
-    const state = editor ? findKey.getState(editor.state) : undefined;
-    const count = state?.matches.length ?? 0;
+    const { query, index, matches } = useEditorState({ editor, selector: ({ editor }) => findKey.getState(editor.state)!, equalityFn: Object.is });
+    const count = matches.length;
+    const reveal = () => editor.view.dom.querySelector('.find-current')?.scrollIntoView({ block: 'center' });
     const set = (meta: { query?: string; index?: number }) => {
-        if (!editor) return;
         editor.view.dispatch(editor.state.tr.setMeta(findKey, meta));
-        const next = findKey.getState(editor.state);
-        const match = next?.matches[next.index];
-        if (match) (editor.view.domAtPos(match.from).node as Element)?.parentElement?.scrollIntoView({ block: 'center' });
-        tick(n => n + 1);
+        reveal();
     };
-    useEffect(() => { input.current?.focus(); return () => { editor?.view.dispatch(editor.state.tr.setMeta(findKey, { query: '' })); }; }, [editor]);
-    const step = (delta: number) => count && set({ index: ((state?.index ?? 0) + delta + count) % count });
+    useEffect(() => () => {
+        if (!editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(findKey, { query: '' }));
+    }, [editor]);
+    const step = (delta: number) => count && set({ index: (index + delta + count) % count });
+    const replace = (all: boolean) => {
+        replaceMatches(editor, replacement, all);
+        reveal();
+    };
     return (
-        <BarSearch
-            label="Find in note"
-            inputRef={input}
-            value={query}
-            onChange={value => { setQuery(value); set({ query: value, index: 0 }); }}
-            onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); step(event.shiftKey ? -1 : 1); } }}
-            onClose={onClose}
-        >
-            <span className="shrink-0 px-1 text-xs text-muted-foreground tabular-nums" aria-live="polite">{query ? `${count ? (state?.index ?? 0) + 1 : 0}/${count}` : ''}</span>
-            <IconButton label="Previous match" disabled={!count} onClick={() => step(-1)}><IconChevronUp /></IconButton>
-            <IconButton label="Next match" disabled={!count} onClick={() => step(1)}><IconChevronDown /></IconButton>
-        </BarSearch>
+        <div className="min-w-0 flex-1 space-y-1 py-2" onKeyDown={event => {
+            if (event.key === 'Escape' && event.target !== input.current) onClose();
+        }}>
+            <BarSearch
+                label="Find in note"
+                inputRef={input}
+                value={query}
+                onChange={value => set({ query: value, index: 0 })}
+                onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); step(event.shiftKey ? -1 : 1); } }}
+                onClose={onClose}
+            >
+                <span className="shrink-0 px-1 text-xs text-muted-foreground tabular-nums" aria-live="polite">{query ? `${count ? index + 1 : 0}/${count}` : ''}</span>
+                <IconButton label="Previous match" disabled={!count} onClick={() => step(-1)}><IconChevronUp /></IconButton>
+                <IconButton label="Next match" disabled={!count} onClick={() => step(1)}><IconChevronDown /></IconButton>
+                {editor.isEditable && <Button variant="ghost" className="px-2" aria-label={expanded ? 'Hide replace' : 'Show replace'} title="Replace" aria-expanded={expanded}
+                    onClick={() => { if (expanded) input.current?.focus(); setExpanded(!expanded); }}>
+                    <IconReplace /><span className="hidden sm:inline">Replace</span>
+                </Button>}
+            </BarSearch>
+            {expanded && editor.isEditable && (
+                <form className="flex items-center gap-1" onSubmit={event => { event.preventDefault(); replace(false); }}>
+                    <Input autoFocus aria-label="Replace with" placeholder="Replace with" className="min-w-0 flex-1" value={replacement} onChange={event => setReplacement(event.target.value)} />
+                    <Button type="submit" variant="outline" disabled={!count}>Replace</Button>
+                    <Button variant="outline" disabled={!count} onClick={() => replace(true)}>Replace all</Button>
+                </form>
+            )}
+        </div>
     );
 }

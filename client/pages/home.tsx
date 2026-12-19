@@ -5,7 +5,7 @@ import { Link, useNavigate } from 'react-router';
 import { api, cache, cached, type Home as HomeData } from '../api.ts';
 import { BarSearch, Header, UserMenu } from '../components/header.tsx';
 import { title } from '../theme.ts';
-import { Button, Dialog, IconButton, Input, Menu, MenuContent, MenuItem, MenuTrigger } from '../ui.tsx';
+import { Button, Dialog, IconButton, Input, Menu, MenuContent, MenuItem, MenuTrigger, useContextMenu } from '../ui.tsx';
 
 export function Home() {
     const navigate = useNavigate();
@@ -14,6 +14,7 @@ export function Home() {
     const [searching, setSearching] = useState(false);
     const [dialog, setDialog] = useState<{ kind: 'new' | 'rename'; id?: number; name: string } | null>(null);
     const upload = useRef<HTMLInputElement>(null);
+    const context = useContextMenu<HomeData['vaults'][number]>();
 
     const load = () => api<HomeData>('/home').then(next => { setData(next); cache('home', next); });
     useEffect(() => { title(); void load(); }, []);
@@ -27,8 +28,21 @@ export function Home() {
         navigate(`/vaults/${vault.id}`);
     }
 
+    const vaultItems = (vault: HomeData['vaults'][number]) => {
+        const owner = vault.owner_id === data?.user.id;
+        return <>
+            <MenuItem onSelect={() => setDialog({ kind: 'rename', id: vault.id, name: vault.name })}><IconPencil />Rename</MenuItem>
+            <MenuItem onSelect={() => { location.href = `/api/vaults/${vault.id}/export`; }}><IconDownload />Export</MenuItem>
+            <MenuItem destructive onSelect={async () => {
+                if (!confirm(owner ? `Delete ${vault.name} and all its notes?` : `Leave ${vault.name}?`)) return;
+                await api(`/vaults/${vault.id}`, { method: 'DELETE' });
+                void load();
+            }}><IconTrash />{owner ? 'Delete' : 'Leave'}</MenuItem>
+        </>;
+    };
     return (
         <div className="flex h-dvh flex-col">
+            {context.render(vaultItems)}
             <Header
                 crumbs={[{ label: 'Docs' }]}
                 actions={
@@ -57,7 +71,7 @@ export function Home() {
                         ) : (
                             <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/70 bg-popover">
                                 {vaults.map(vault => (
-                                    <li key={vault.id} className="group flex items-center pr-2 transition-colors hover:bg-accent/40">
+                                    <li key={vault.id} onContextMenu={event => context.open(event, vault)} className="group flex items-center pr-2 transition-colors hover:bg-accent/40">
                                         <Link to={`/vaults/${vault.id}`} className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
                                             <IconFolder className="size-4 shrink-0 text-muted-foreground" />
                                             <span className="truncate text-sm font-medium">{vault.name}</span>
@@ -68,16 +82,7 @@ export function Home() {
                                         </Link>
                                         <Menu>
                                             <MenuTrigger asChild><IconButton label={`Actions for ${vault.name}`}><IconDots /></IconButton></MenuTrigger>
-                                            <MenuContent>
-                                                <MenuItem onSelect={() => setDialog({ kind: 'rename', id: vault.id, name: vault.name })}><IconPencil />Rename</MenuItem>
-                                                <MenuItem onSelect={() => { location.href = `/api/vaults/${vault.id}/export`; }}><IconDownload />Export</MenuItem>
-                                                <MenuItem destructive onSelect={async () => {
-                                                    const owner = vault.owner_id === data?.user.id;
-                                                    if (!confirm(owner ? `Delete ${vault.name} and all its notes?` : `Leave ${vault.name}?`)) return;
-                                                    await api(`/vaults/${vault.id}`, { method: 'DELETE' });
-                                                    void load();
-                                                }}><IconTrash />{vault.owner_id === data?.user.id ? 'Delete' : 'Leave'}</MenuItem>
-                                            </MenuContent>
+                                            <MenuContent>{vaultItems(vault)}</MenuContent>
                                         </Menu>
                                     </li>
                                 ))}

@@ -101,6 +101,9 @@
 .note blockquote p:first-of-type::before, .note blockquote p:last-of-type::after { content: none; }
 .note pre { background: var(--secondary) !important; color: var(--foreground) !important; border-radius: var(--radius); }
 .dark .note pre { background: #070708 !important; }
+.note .ProseMirror[contenteditable=false] .code-language,
+.note .ProseMirror[contenteditable=true] .code-language + span { display: none; }
+.note .code-language option { background: var(--popover); color: var(--popover-foreground); }
 .note img { border-radius: 4px; display: inline; }
 .note .note-image {
     display: inline-block; position: relative; vertical-align: middle; max-width: 100%;
