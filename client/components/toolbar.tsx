@@ -65,14 +65,14 @@ function LinkTool({ editor, className }: { editor: Editor | null; className: str
                 </IconButton>
             </PopoverTrigger>
             <PopoverContent align="center" className="w-80 max-w-[calc(100vw-1rem)] p-3" onCloseAutoFocus={event => event.preventDefault()}>
-                <form className="grid gap-2" onSubmit={event => { event.preventDefault(); apply(false); }}>
-                    <label className="grid gap-2 text-sm font-medium">Link address
-                        <Input placeholder="https://… or /Note.md" value={address} autoCapitalize="none" spellCheck={false} aria-invalid={invalid}
+                <form className="grid gap-3" onSubmit={event => { event.preventDefault(); apply(false); }}>
+                    <label className="grid min-w-0 gap-2 text-sm font-medium">Link address
+                        <Input className="min-w-0 font-normal" placeholder="https://… or /Note.md" value={address} autoCapitalize="none" spellCheck={false} aria-invalid={invalid}
                             onChange={event => { setAddress(event.target.value); setInvalid(false); }} />
                     </label>
                     {invalid && <p role="alert" className="text-sm text-destructive">Cannot apply this link here.</p>}
-                    <div className="flex items-center justify-end gap-2">
-                        {existing && <Button className="mr-auto text-destructive" variant="ghost" onClick={() => apply(true)}>Remove link</Button>}
+                    <div className="grid auto-cols-fr grid-flow-col gap-2">
+                        {existing && <Button variant="outline" className="hover:text-destructive" onClick={() => apply(true)}>Remove link</Button>}
                         <Button type="submit" disabled={!address.trim()}>{existing ? 'Save' : 'Add link'}</Button>
                     </div>
                 </form>

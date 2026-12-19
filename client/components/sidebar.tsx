@@ -4,7 +4,7 @@ import { IconChevronRight, IconDots, IconFilePlus, IconFileText, IconFolder, Ico
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useMemo, useRef, useState } from 'react';
 import type { TreeNode } from '../api.ts';
-import { isInside, type Tree } from '../tree.ts';
+import { fileName, isImageFile, isInside, type Tree } from '../tree.ts';
 import { cn, IconButton, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../ui.tsx';
 
 export type TreeActions = {
@@ -17,6 +17,9 @@ export type TreeActions = {
     pin: (node: TreeNode, pinned: boolean) => void;
     trash: () => void;
 };
+
+// Keep image attachments in the vault tree for link resolution, but out of navigation.
+const visible = (node: TreeNode) => node.kind !== 'file' || !isImageFile(fileName(node));
 
 export function Sidebar({ name, tree, pins, selected, main, actions }: { name: string; tree: Tree; pins: number[]; selected: number | null; main: number | null; actions: TreeActions }) {
     // The vault's main note starts expanded so its sub-notes are visible.
@@ -38,6 +41,7 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
         const out: { node: TreeNode; depth: number }[] = [];
         const walk = (parent: number | null, depth: number) => {
             for (const node of tree.children.get(parent) ?? []) {
+                if (!visible(node)) continue;
                 out.push({ node, depth });
                 if (expanded.has(node.id)) walk(node.id, depth + 1);
             }
@@ -52,7 +56,7 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
         setOpen(prev => { const next = new Set(prev); if (opening) { next.add(id); } else { next.delete(id); } return next; });
         setClosed(prev => { const next = new Set(prev); if (opening) { next.delete(id); } else { next.add(id); } return next; });
     };
-    const pinned = pins.map(id => tree.nodes.get(id)).filter((n): n is TreeNode => !!n);
+    const pinned = pins.map(id => tree.nodes.get(id)).filter((n): n is TreeNode => !!n && visible(n));
     const canDrop = (target: number | null) => drag && drag.id !== target && (target === null || (!isInside(tree, target, drag.id) && tree.nodes.get(target)?.kind !== 'file'));
 
     return (
@@ -89,7 +93,7 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
                 <div role="tree" style={{ height: virtual.getTotalSize(), position: 'relative' }}>
                     {virtual.getVirtualItems().map(item => {
                         const { node, depth } = rows[item.index];
-                        const kids = tree.children.get(node.id)?.length ?? 0;
+                        const kids = tree.children.get(node.id)?.some(visible);
                         const isOpen = expanded.has(node.id);
                         const isPinned = pins.includes(node.id);
                         return (

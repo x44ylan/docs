@@ -26,6 +26,7 @@ async function start() {
     throw new Error('server did not start');
 }
 async function stop(signal: NodeJS.Signals = 'SIGTERM') {
+    if (server.exitCode !== null || server.signalCode !== null) return;
     const exited = new Promise(resolve => server.once('exit', resolve));
     server.kill(signal);
     await exited;
@@ -52,7 +53,7 @@ function live(name: string, who = alex) {
     const provider = new HocuspocusProvider({ websocketProvider: socket, name, document: doc, token: 'access' });
     provider.attach();
     const synced = new Promise<void>((resolve, reject) => { provider.on('synced', () => resolve()); provider.on('authenticationFailed', () => reject(new Error('denied'))); setTimeout(() => reject(new Error('timeout')), 5000); });
-    return { doc, provider, synced, close: () => { provider.destroy(); socket.destroy(); } };
+    return { doc, provider, socket, synced, close: () => { provider.destroy(); socket.destroy(); } };
 }
 
 const checks: { name: string; ok: boolean; error?: string }[] = [];
@@ -61,6 +62,10 @@ async function check(name: string, fn: () => Promise<void>) {
     if (only && !name.startsWith(only)) return;
     try { await fn(); checks.push({ name, ok: true }); console.log(`ok   ${name}`); }
     catch (error) { checks.push({ name, ok: false, error: String((error as Error).stack ?? error) }); console.log(`FAIL ${name}\n     ${(error as Error).message}`); }
+    finally {
+        // A failed check can leave a large document or a crashed renderer behind.
+        if (browser) await Promise.allSettled(browser.contexts().map(context => context.close()));
+    }
 }
 
 let browser: Browser | undefined;
@@ -297,12 +302,14 @@ try {
         const a = live(`note:${note.id}`);
         const b = live(`note:${note.id}`);
         await Promise.all([a.synced, b.synced]);
-        a.provider.disconnect();
+        a.socket.disconnect();
         const text = (doc: Y.Doc) => ((doc.getXmlFragment('default').get(0) as Y.XmlElement).get(0) as Y.XmlText);
         text(a.doc).insert(0, 'offline-a ');
         text(b.doc).insert(0, 'online-b ');
         await wait(500);
-        await a.provider.connect();
+        assert.doesNotMatch(text(b.doc).toString(), /offline-a/);
+        assert.doesNotMatch(text(a.doc).toString(), /online-b/);
+        await a.socket.connect();
         await wait(2800);
         const saved = (await mcp('read', { noteId: note.id })).content;
         assert.ok(saved.includes('offline-a') && saved.includes('online-b') && saved.includes('shared'), saved);
@@ -448,6 +455,8 @@ try {
             assert.equal(readFileSync(`${restored}/files/${vault.id}/Labs.md`, 'utf8'), (await get(`/vaults/${vault.id}/nodes/${main}`)).markdown);
         } finally {
             second.kill('SIGKILL');
+            rmSync(restored, { recursive: true, force: true });
+            rmSync(dir, { recursive: true, force: true });
         }
     });
 
@@ -463,6 +472,77 @@ try {
         const after = await loaded();
         assert.ok(notes.every(n => !after.includes(`note:${n.id}`)), after.join());
         for (const n of notes) await mcp('delete', { noteId: n.id });
+    });
+
+    // Mutations must leave the old tree intact on failure. Successful moves
+    // must keep the same attachment even if its old filename exists at the destination.
+    await check('regression: invalid rename rolls back the accompanying move', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Atomic', content: 'Keep this' });
+        const path = `/vaults/${vault.id}/nodes/${item.id}`;
+        assert.equal((await call('PATCH', path, { parent_id: main, name: 'bad/name' })).status, 400);
+        assert.equal((await call('GET', path)).data.parent_id, null);
+    });
+
+    await check('regression: moving a note and renaming its image keep the original download and size', async () => {
+        const box = (await call('POST', '/vaults', { name: 'Pictures' })).data;
+        const root = (await call('GET', `/vaults/${box.id}`)).data.main;
+        const item = await mcp('create', { vaultId: box.id, parentId: root, name: 'Slide', content: '' });
+        const upload = async (id: number, bytes: Uint8Array) => {
+            const form = new FormData();
+            form.set('file', new File([new Uint8Array(bytes)], 'My photo.png', { type: 'image/png' }));
+            const response = await fetch(`${base}/api/vaults/${box.id}/nodes/${id}/files`, { method: 'POST', headers: { 'cf-access-jwt-assertion': alex }, body: form });
+            assert.equal(response.status, 201);
+            return response.json();
+        };
+        const original = readFileSync('public/icon.png');
+        const image = await upload(item.id, original);
+        await upload(root, new Uint8Array([0]));
+        await mcp('update', { noteId: item.id, operation: 'replace', content: `![Photo](${image.src} "{width=180}")\n` });
+        const verify = async () => {
+            const { content } = await mcp('read', { noteId: item.id });
+            const path = /!\[Photo\]\((\S+) "\{width=180\}"\)/.exec(content)?.[1];
+            assert.ok(path, content);
+            const res = await fetch(`${base}/api/vaults/${box.id}/files?from=${item.id}&path=${encodeURIComponent(path)}`, { headers: { 'cf-access-jwt-assertion': alex } });
+            assert.equal(res.status, 200);
+            assert.ok(Buffer.from(await res.arrayBuffer()).equals(original), 'move substituted another image');
+        };
+        await mcp('move', { noteId: item.id, parentId: null });
+        await verify();
+        await mcp('rename_item', { vaultId: box.id, nodeId: image.id, name: 'New photo' });
+        await verify();
+    });
+
+    await check('regression: restoring a subtree rebuilds backlinks after all children return', async () => {
+        const parent = await mcp('create', { vaultId: vault.id, name: 'RestoreTree', content: '' });
+        const target = await mcp('create', { vaultId: vault.id, parentId: parent.id, name: 'Target', content: '' });
+        await mcp('update', { noteId: parent.id, content: '[child](/RestoreTree/Target.md)' });
+        await mcp('delete', { noteId: parent.id });
+        await call('POST', `/vaults/${vault.id}/trash/${parent.id}`);
+        assert.deepEqual((await mcp('backlinks', { noteId: target.id })).map((link: { id: number }) => link.id), [parent.id]);
+    });
+
+    await check('regression: a move before autosave uses the live image path and skips code samples', async () => {
+        const item = await mcp('create', { vaultId: vault.id, parentId: main, name: 'Unsaved image', content: 'Text\n\n```md\n![Demo](fresh.png)\n```\n' });
+        const form = new FormData();
+        form.set('file', new File([readFileSync('public/icon.png')], 'fresh.png', { type: 'image/png' }));
+        const upload = await fetch(`${base}/api/vaults/${vault.id}/nodes/${item.id}/files`, { method: 'POST', headers: { 'cf-access-jwt-assertion': alex }, body: form });
+        assert.equal(upload.status, 201);
+        const a = live(`note:${item.id}`);
+        const b = live(`note:${item.id}`);
+        try {
+            await Promise.all([a.synced, b.synced]);
+            const image = new Y.XmlElement('image');
+            image.setAttribute('src', 'fresh.png');
+            image.setAttribute('alt', 'Live');
+            (a.doc.getXmlFragment('default').get(0) as Y.XmlElement).insert(1, [image]);
+            for (let i = 0; i < 40 && !b.doc.getXmlFragment('default').toString().includes('Live'); i++) await wait(25);
+            assert.match(b.doc.getXmlFragment('default').toString(), /Live/);
+            await mcp('move', { noteId: item.id, parentId: null });
+            await wait(250);
+            const text = b.doc.getXmlFragment('default').toString();
+            assert.match(text, /src="\/Labs\/fresh.png"/);
+            assert.ok(text.includes('![Demo](fresh.png)'), 'rewrote literal code');
+        } finally { a.close(); b.close(); }
     });
 
     // --- Browser ----------------------------------------------------------
@@ -481,6 +561,52 @@ try {
         return { page, errors };
     };
     const editorReady = (page: Page, timeout = 10_000) => page.locator('.note .ProseMirror[contenteditable="true"]').waitFor({ timeout });
+
+    await check('regression: a slow note switch cannot leave the previous note editable', async () => {
+        const first = await mcp('create', { vaultId: vault.id, name: 'Slow first', content: 'First body' });
+        const second = await mcp('create', { vaultId: vault.id, name: 'Slow second', content: 'Second body' });
+        const { page, errors } = await open({ width: 1440, height: 900 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${first.id}`);
+        await editorReady(page);
+        let release!: () => void;
+        const pending = new Promise<void>(resolve => { release = resolve; });
+        await page.route(`**/nodes/${second.id}`, async route => { await pending; await route.continue(); });
+        try {
+            await page.getByRole('tree').getByRole('button', { name: 'Slow second', exact: true }).click();
+            await page.waitForURL(`**file=${second.id}`);
+            await page.locator('.ProseMirror[contenteditable=true]', { hasText: 'First body' }).waitFor({ state: 'hidden', timeout: 1200 });
+        } finally { release(); }
+        await page.locator('.ProseMirror[contenteditable=true]', { hasText: 'Second body' }).waitFor({ timeout: 5000 });
+        assert.deepEqual(errors, []);
+        await page.context().close();
+    });
+
+    await check('regression: a slow search cannot replace a newer result', async () => {
+        const { page, errors } = await open({ width: 390, height: 844 });
+        await page.goto(`${base}/vaults/${vault.id}?file=${main}`);
+        await editorReady(page);
+        let release!: () => void;
+        const pending = new Promise<void>(resolve => { release = resolve; });
+        await page.route('**/api/search?*', async route => {
+            const name = new URL(route.request().url()).searchParams.get('q');
+            if (name === 'Earlier') await pending;
+            await route.fulfill({ json: [{ id: name === 'Earlier' ? main : child.id, name, vault_id: vault.id, vault: 'Labs', snippet: '' }] });
+        });
+        await page.keyboard.press('ControlOrMeta+k');
+        const input = page.getByPlaceholder('Search notes');
+        const sent = page.waitForRequest('**/api/search?q=Earlier');
+        await input.fill('Earlier');
+        await sent;
+        await input.fill('Latest');
+        const latest = page.getByRole('option', { name: /Latest/ });
+        await latest.waitFor({ timeout: 4000 });
+        release();
+        await page.unrouteAll({ behavior: 'wait' });
+        await page.waitForLoadState('networkidle');
+        assert.equal(await latest.count(), 1);
+        assert.deepEqual(errors, []);
+        await page.context().close();
+    });
 
     await check('browser: two people see each other typing, with named cursors', async () => {
         await call('POST', `/vaults/${vault.id}/members`, { email: 'sam@example.test' });
@@ -535,6 +661,44 @@ try {
         await page.context().close();
     });
 
+    // Drag in both directions, preserve widths across reloads, reset and ensure
+    // neither the editor nor shared pages inherit desktop handles on phones.
+    await check('browser: resize both sidebars on notes and shared pages', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Resizable', content: '# Start\n\n## Finish\n' });
+        const token = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
+        for (const path of [`/vaults/${vault.id}`, `/share/${token}`]) {
+            const { page, errors } = await open({ width: 1440, height: 900 });
+            await page.goto(`${base}${path}?file=${item.id}`);
+            const left = page.getByRole('separator', { name: 'Resize notes sidebar' });
+            const right = page.getByRole('separator', { name: 'Resize outline' });
+            const widths = async () => {
+                await right.waitFor({ timeout: 5000 });
+                return Promise.all([page.locator('aside').first(), page.getByRole('navigation', { name: 'On this page' })]
+                    .map(panel => panel.evaluate(el => el.getBoundingClientRect().width)));
+            };
+            const [a, b] = await widths();
+            for (const [handle, delta] of [[left, 60], [right, -48]] as const) {
+                await handle.hover();
+                const box = (await handle.boundingBox())!;
+                await page.mouse.down();
+                await page.mouse.move(box.x + box.width / 2 + delta, box.y + box.height / 2, { steps: 6 });
+                await page.mouse.up();
+            }
+            assert.deepEqual(await widths(), [a + 60, b + 48]);
+            await page.reload();
+            assert.deepEqual(await widths(), [a + 60, b + 48]);
+            await right.press('ArrowRight');
+            assert.deepEqual(await widths(), [a + 60, b + 32]);
+            await left.dblclick();
+            await right.dblclick();
+            assert.deepEqual(await widths(), [a, b]);
+            await page.setViewportSize({ width: 390, height: 844 });
+            assert.equal(await page.getByRole('separator', { name: /Resize/ }).count(), 0);
+            assert.deepEqual(errors, []);
+            await page.context().close();
+        }
+    });
+
     // Outline failures: cramped layouts, stale active sections, broken jumps,
     // mobile access, live heading edits, and an empty rail after switching notes.
     await check('browser: right contents follows scrolling, edits and viewport changes', async () => {
@@ -571,11 +735,16 @@ try {
             await rail.waitFor({ state: 'detached' });
             await page.getByRole('button', { name: 'More', exact: true }).click();
             await page.getByRole('menuitem', { name: 'Contents', exact: true }).click();
-            await page.getByRole('list', { name: 'Contents' }).getByRole('button', { name: 'Details', exact: true }).waitFor();
+            const details = page.getByRole('list', { name: 'Contents' }).getByRole('button', { name: 'Details', exact: true });
+            await details.waitFor();
+            const bounds = (await details.boundingBox())!;
+            assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width, `contents clipped at ${width}px`);
             assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
             await page.screenshot({ path: `${artifacts}/contents-${width}.png` });
-            await page.keyboard.press('Escape');
-            await page.keyboard.press('Escape');
+            await details.click();
+            await details.waitFor({ state: 'hidden', timeout: 2000 });
+            await page.waitForFunction(() => Math.abs(document.getElementById('details')!.getBoundingClientRect().top - document.querySelector('main')!.getBoundingClientRect().top) <= 32);
+            await page.locator('main').evaluate(el => { el.scrollTop = 0; });
             if (width === 1100) await page.getByRole('button', { name: 'Toggle notes', exact: true }).click();
         }
         await page.setViewportSize({ width: 1440, height: 900 });
@@ -752,7 +921,7 @@ try {
             await page.getByRole('menuitem', { name: 'Share', exact: true }).click();
             const dialog = page.getByRole('dialog', { name: 'Share', exact: true });
             await dialog.getByRole('textbox', { name: 'Add people by name or email' }).waitFor();
-            await page.close();
+            await page.context().close();
         }
     });
 
@@ -930,6 +1099,12 @@ try {
         assert.equal((await call('GET', `/vaults/${big.id}/nodes/${bigMain}/versions`)).data.filter((v: { source: string }) => v.source === 'web').length <= 1, true);
         const rows = await page.locator('[role="treeitem"]').count();
         assert.ok(rows < 200, `tree rendered ${rows} rows`);
+        const outline = page.locator('.page-outline');
+        await outline.getByRole('button', { name: 'Part 0', exact: true }).waitFor();
+        assert.ok(await outline.locator('button').count() < 200, 'outline rendered off-screen headings');
+        await outline.evaluate(el => { el.scrollTop = el.scrollHeight; });
+        const lastHeading = content.match(/^## Part \d+/gm)!.at(-1)!.slice(3);
+        await outline.getByRole('button', { name: lastHeading, exact: true }).waitFor();
         // Off-screen rows are virtualised; open through search like a user would.
         await page.keyboard.press('ControlOrMeta+k');
         await page.getByPlaceholder('Search notes').fill('Note 10');
@@ -953,6 +1128,79 @@ try {
         // PLAN.md targets: first paint under 1 s, switching notes under 150 ms.
         assert.ok(firstPaint < 1000, `first paint of a 1 MB note ${firstPaint}ms`);
         assert.ok(typical < 150, `switching notes ${typical}ms`);
+        assert.deepEqual(errors, []);
+        await page.context().close();
+    });
+
+    await check('browser: paste images, reload, and download the original from the note and shared page', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Screenshots', content: '# Screenshots\n\nHere\n\nLater\n' });
+        const { page, errors } = await open({ width: 1280, height: 800 });
+        const bytes = readFileSync('public/icon.png');
+        await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+        await editorReady(page);
+        const first = page.locator('.ProseMirror p').first();
+        await first.click();
+        await page.keyboard.press('End');
+        await page.evaluate(async data => {
+            const png = new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))], { type: 'image/png' });
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+        }, bytes.toString('base64'));
+        await page.keyboard.press('Control+v');
+        await first.locator('img').waitFor({ timeout: 5000 });
+        await first.locator('img').evaluate(img => (img as HTMLImageElement).decode());
+        // Some clipboard providers send a PNG file with no extension. Move the
+        // cursor while the upload is in flight; the paste belongs on the first line.
+        let release!: () => void;
+        const pending = new Promise<void>(resolve => { release = resolve; });
+        await page.route('**/nodes/*/files', async route => { await pending; await route.continue(); });
+        await first.evaluate((p, data) => {
+            const clipboardData = new DataTransfer();
+            clipboardData.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], 'Screenshot', { type: 'image/png' }));
+            p.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+        }, bytes.toString('base64'));
+        await page.locator('.ProseMirror p').last().click();
+        release();
+        await first.locator('img').nth(1).waitFor({ timeout: 5000 });
+        for (let i = 0; i < 50 && !(await mcp('read', { noteId: item.id })).content.includes('Screenshot.png'); i++) await wait(100);
+        assert.match((await mcp('read', { noteId: item.id })).content, /!\[Screenshot\]\(Screenshot\.png\)/);
+        // Resize only the second image. Check for distortion, lost width after reload,
+        // public editing controls, and changes to the downloaded file.
+        const resized = first.locator('img').nth(1);
+        await resized.hover({ timeout: 3000 });
+        const grip = page.getByRole('button', { name: 'Resize image' }).nth(1);
+        await grip.hover({ timeout: 3000 });
+        const box = (await grip.boundingBox())!;
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width / 2 + 160, box.y + box.height / 2 + 160, { steps: 8 });
+        await page.mouse.up();
+        assert.equal((await resized.boundingBox())!.width, 192);
+        assert.equal((await first.locator('img').first().boundingBox())!.width, 32);
+        for (let i = 0; i < 50 && !(await mcp('read', { noteId: item.id })).content.includes('192'); i++) await wait(100);
+        assert.match((await mcp('read', { noteId: item.id })).content, /Screenshot\.png.*192/);
+        const download = async () => {
+            const image = page.locator('.note img').nth(1);
+            await image.evaluate(img => (img as HTMLImageElement).decode());
+            const size = (await image.boundingBox())!;
+            assert.deepEqual([size.width, size.height], [192, 192]);
+            await image.hover();
+            const [file] = await Promise.all([
+                page.waitForEvent('download', { timeout: 5000 }),
+                page.getByRole('link', { name: 'Download image' }).nth(1).click({ timeout: 3000 }),
+            ]);
+            assert.equal(file.suggestedFilename(), 'Screenshot.png');
+            assert.deepEqual(readFileSync(await file.path()), bytes);
+        };
+        await page.reload();
+        await editorReady(page);
+        const sidebar = page.getByRole('tree');
+        await sidebar.waitFor();
+        assert.equal(await sidebar.getByRole('button', { name: 'Screenshot', exact: true }).count(), 0, 'image attachment appeared as a note');
+        await download();
+        const token = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.goto(`${base}/share/${token}?file=${item.id}`);
+        await download();
+        assert.equal(await page.getByRole('button', { name: 'Resize image' }).count(), 0);
         assert.deepEqual(errors, []);
         await page.context().close();
     });
@@ -1091,8 +1339,9 @@ try {
     });
 
     await check('browser: note navigation stays outside the editor and inside the shared vault', async () => {
-        const first = await mcp('create', { vaultId: vault.id, parentId: child.id, name: 'First', content: '# First' });
-        const last = await mcp('create', { vaultId: vault.id, parentId: child.id, name: 'Last', content: '# Last' });
+        const parent = await mcp('create', { vaultId: vault.id, parentId: main, name: 'Chapters', content: '# Chapters' });
+        const first = await mcp('create', { vaultId: vault.id, parentId: parent.id, name: 'First', content: '# First' });
+        const last = await mcp('create', { vaultId: vault.id, parentId: parent.id, name: 'Last', content: '# Last' });
         const share = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
         for (const path of [`/vaults/${vault.id}`, `/share/${share}`]) {
             const { page } = await open({ width: 390, height: 844 });
@@ -1105,7 +1354,7 @@ try {
             await nav.getByRole('link', { name: 'Previous: First' }).waitFor();
             assert.equal(new URL(page.url()).pathname, path);
             assert.equal(new URL(page.url()).searchParams.get('file'), String(last.id));
-            await nav.getByRole('link', { name: 'Back to Child' }).click();
+            await nav.getByRole('link', { name: 'Back to Chapters' }).click();
             await nav.getByRole('link', { name: 'Back to Labs' }).waitFor();
             await page.context().close();
         }
@@ -1189,7 +1438,8 @@ try {
     });
 } finally {
     await browser?.close();
-    server.kill('SIGTERM');
+    await stop();
+    rmSync(data, { recursive: true, force: true });
     const failed = checks.filter(c => !c.ok);
     writeFileSync(`${artifacts}/report.json`, JSON.stringify({ finished: new Date().toISOString(), passed: checks.length - failed.length, failed: failed.length, checks, server: serverLog.join('').slice(-20000) }, null, 2));
     console.log(`\n${checks.length - failed.length}/${checks.length} passed`);

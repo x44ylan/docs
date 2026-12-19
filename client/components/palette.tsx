@@ -4,6 +4,7 @@ import { Dialog as D } from 'radix-ui';
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { api, type Home } from '../api.ts';
+import { useSearch } from './use-search.ts';
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '../ui.tsx';
 
 export type Action = { label: string; icon: React.ReactNode; run: () => void };
@@ -12,7 +13,7 @@ type Result = { id: number; vault_id: number; vault: string; name: string; snipp
 export function Palette({ open, onOpenChange, actions = [], vaultId, vaultsOnly = false }: { open: boolean; onOpenChange: (open: boolean) => void; actions?: Action[]; vaultId?: number; vaultsOnly?: boolean }) {
     const navigate = useNavigate();
     const [query, setQuery] = useState('');
-    const [results, setResults] = useState<Result[]>([]);
+    const search = useSearch<Result>(open && !vaultsOnly && query.trim() ? `/search?q=${encodeURIComponent(query.trim())}` : null);
     const [vaults, setVaults] = useState<Home['vaults']>([]);
     const [vaultError, setVaultError] = useState(false);
     useEffect(() => {
@@ -22,13 +23,8 @@ export function Palette({ open, onOpenChange, actions = [], vaultId, vaultsOnly 
         void api<Home>('/home', { quiet: true }).then(home => { if (active) setVaults(home.vaults); }).catch(() => { if (active) setVaultError(true); });
         return () => { active = false; };
     }, [open]);
-    useEffect(() => {
-        if (vaultsOnly || !query.trim()) return setResults([]);
-        const timer = setTimeout(async () => setResults(await api<Result[]>(`/search?q=${encodeURIComponent(query)}`, { quiet: true })), 120);
-        return () => clearTimeout(timer);
-    }, [query, vaultsOnly]);
     const go = (to: string) => { onOpenChange(false); navigate(to); };
-    const sorted = [...results].sort((a, b) => Number(b.vault_id === vaultId) - Number(a.vault_id === vaultId));
+    const sorted = [...search.items].sort((a, b) => Number(b.vault_id === vaultId) - Number(a.vault_id === vaultId));
     return (
         <D.Root open={open} onOpenChange={onOpenChange}>
             <D.Portal>
@@ -41,7 +37,7 @@ export function Palette({ open, onOpenChange, actions = [], vaultId, vaultsOnly 
                             <CommandInput autoFocus placeholder={vaultsOnly ? 'Find a vault' : 'Search notes'} value={query} onValueChange={setQuery} className="px-0" />
                         </div>
                         <CommandList className="border-t">
-                            {query && <CommandEmpty>No results</CommandEmpty>}
+                            {query && <CommandEmpty>{search.pending ? 'Searching…' : search.failed ? 'Could not search notes. Try again.' : 'No results'}</CommandEmpty>}
                             {!vaultsOnly && !!sorted.length && (
                                 <CommandGroup heading="Notes">
                                     {sorted.map(result => (

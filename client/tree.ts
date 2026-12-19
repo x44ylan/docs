@@ -21,6 +21,7 @@ export function buildTree(list: TreeNode[]): Tree {
 }
 
 export const fileName = (node: TreeNode) => (node.kind === 'note' ? `${node.name}.md` : node.kind === 'file' && node.ext ? `${node.name}.${node.ext}` : node.name);
+export const isImageFile = (name: string) => /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(name);
 
 export function ancestors(tree: Tree, id: number): TreeNode[] {
     const chain: TreeNode[] = [];
@@ -37,7 +38,7 @@ export function pathOf(tree: Tree, id: number): string {
 export function resolve(tree: Tree, fromId: number, href: string): TreeNode | undefined {
     if (/^[a-z][a-z0-9+.-]*:|^\/\/|^#/i.test(href)) return;
     let target = href.split('#')[0];
-    try { target = decodeURI(target); } catch { /* raw */ }
+    try { target = decodeURIComponent(target); } catch { /* raw */ }
     // Relative links resolve against the note's folder, as on the server.
     const base = pathOf(tree, fromId).split('/').slice(0, -1).filter(Boolean);
     const parts = target.startsWith('/') ? [] : [...base];

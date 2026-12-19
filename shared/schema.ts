@@ -66,6 +66,28 @@ const HtmlBlock = TiptapNode.create({
     renderMarkdown: (node: JSONContent) => (node.content ?? []).map(child => child.text ?? '').join(''),
 });
 
+// Keep the source URL intact for other Markdown readers. Only resized images
+// get a width hint at the end of the optional Markdown image title.
+const NoteImage = Image.extend({
+    parseMarkdown(token, helpers) {
+        const title = token.title ?? '';
+        const size = /(?:^| )\{width=([1-9]\d{0,4})\}$/.exec(title);
+        return helpers.createNode('image', {
+            src: token.href, alt: token.text,
+            title: size ? title.slice(0, size.index) || null : token.title,
+            width: size ? Number(size[1]) : null,
+        });
+    },
+    renderMarkdown(node, helpers, context) {
+        const width = Number(node.attrs?.width);
+        if (Number.isInteger(width) && width > 0 && width < 100000) {
+            const title = [node.attrs?.title, `{width=${width}}`].filter(Boolean).join(' ');
+            node = { ...node, attrs: { ...node.attrs, title } };
+        }
+        return this.parent!(node, helpers, context);
+    },
+}).configure({ inline: true });
+
 // Browser-only behaviour (node views, collaboration, menus) is added by the
 // client on top of these; they never change what is stored.
 // No automatic trailing paragraph: it would edit every note that ends with a
@@ -77,7 +99,7 @@ export const starterKit = (options: Partial<Parameters<typeof StarterKit.configu
 export const extensions: AnyExtension[] = [
     starterKit(),
     CodeBlockLowlight.configure({ lowlight, defaultLanguage: null }),
-    Image.configure({ inline: true }),
+    NoteImage,
     TaskList.extend({
         markdownTokenizer: only(TaskList.config.markdownTokenizer as Tokenizer, /^[ \t]*[-+*][ \t]+\[[ xX]\]/),
     }),

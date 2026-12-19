@@ -10,6 +10,7 @@ import { api, type User } from '../api.ts';
 import { findKey } from '../editor/extensions.ts';
 import type { Heading } from './contents.tsx';
 import { BarSearch } from './header.tsx';
+import { useSearch } from './use-search.ts';
 import { Button, cn, Dialog, IconButton, Input } from '../ui.tsx';
 
 // --- Sharing ---------------------------------------------------------------
@@ -18,17 +19,12 @@ export function ShareDialog({ vaultId, open, onOpenChange }: { vaultId: number; 
     const [members, setMembers] = useState<(User & { owner: number })[]>([]);
     const [share, setShare] = useState<{ public: number; share_token: string | null }>({ public: 0, share_token: null });
     const [query, setQuery] = useState('');
-    const [people, setPeople] = useState<User[]>([]);
+    const { items: people, failed } = useSearch<User>(open && query.trim() ? `/vaults/${vaultId}/people?q=${encodeURIComponent(query.trim())}` : null);
     const load = async () => {
         setMembers(await api(`/vaults/${vaultId}/members`));
         setShare(await api(`/vaults/${vaultId}/share`));
     };
-    useEffect(() => { if (open) void load(); }, [open]);
-    useEffect(() => {
-        if (!open || !query.trim()) return setPeople([]);
-        const timer = setTimeout(async () => setPeople(await api(`/vaults/${vaultId}/people?q=${encodeURIComponent(query)}`, { quiet: true })), 150);
-        return () => clearTimeout(timer);
-    }, [query, open]);
+    useEffect(() => { if (open) void load(); else setQuery(''); }, [open, vaultId]);
     const add = async (email: string) => {
         await api(`/vaults/${vaultId}/members`, { body: { email } });
         setQuery('');
@@ -41,6 +37,7 @@ export function ShareDialog({ vaultId, open, onOpenChange }: { vaultId: number; 
         <Dialog open={open} onOpenChange={onOpenChange} title="Share" top>
             <form className="relative" onSubmit={event => { event.preventDefault(); if (query.includes('@')) void add(query); }}>
                 <Input aria-label="Add people by name or email" placeholder="Add people" value={query} onChange={event => setQuery(event.target.value)} autoComplete="off" />
+                {failed && <p role="status" className="mt-2 text-sm text-muted-foreground">Could not search people. Try again.</p>}
                 {!!people.length && (
                     <ul role="listbox" className="absolute inset-x-0 top-10 z-10 rounded-lg border bg-popover p-1 shadow-md">
                         {people.map(person => (

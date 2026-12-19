@@ -5,10 +5,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router';
 import type { TreeNode } from '../api.ts';
 import { NoteNavigation } from '../components/note-navigation.tsx';
+import { ResizableSidebar } from '../components/resizable-sidebar.tsx';
 import { Contents, PageOutline, type Heading } from '../components/contents.tsx';
 import { Header, DocIcon } from '../components/header.tsx';
 import { buildTree, resolve } from '../tree.ts';
 import { createLazyLowlight } from '../editor/lowlight.ts';
+import { imageFrame } from '../editor/image.ts';
 import type { RootContent } from 'hast';
 import { title, useTheme } from '../theme.ts';
 import { cn, IconButton, Popover, PopoverContent, PopoverTrigger } from '../ui.tsx';
@@ -33,9 +35,6 @@ export function Share() {
     const [data, setData] = useState<Shared>();
     const [error, setError] = useState('');
     const [sidebar, setSidebar] = useState(() => matchMedia('(min-width: 1024px)').matches);
-    const [width, setWidth] = useState(256);
-    const drag = useRef<{ pointer: number; offset: number } | null>(null);
-    const resize = (next: number) => setWidth(Math.max(180, Math.min(480, next)));
     const { dark, toggle } = useTheme();
     const [grammarVersion, setGrammarVersion] = useState(0);
     const [highlighter] = useState(() => createLazyLowlight(() => setGrammarVersion(version => version + 1)));
@@ -69,7 +68,9 @@ export function Share() {
         const doc = new DOMParser().parseFromString(DOMPurify.sanitize(data.note.html), 'text/html');
         doc.querySelectorAll('img').forEach(img => {
             const src = img.getAttribute('src') ?? '';
-            if (!/^(https?:|data:)/.test(src)) img.src = `/share/${token}/files?from=${data.note!.id}&path=${encodeURIComponent(src)}`;
+            if (!src || /^(https?:|data:)/i.test(src)) return;
+            img.src = `/share/${token}/files?from=${data.note!.id}&path=${encodeURIComponent(src)}`;
+            if (!img.closest('a')) imageFrame(img, src);
         });
         for (const code of doc.querySelectorAll('pre > code')) {
             const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9);
@@ -132,7 +133,7 @@ export function Share() {
                 actions={headings.length >= 2 && (
                     <Popover open={contentsOpen} onOpenChange={setContentsOpen}>
                         <PopoverTrigger asChild><IconButton label="Contents" className="xl:hidden"><IconListDetails /></IconButton></PopoverTrigger>
-                        <PopoverContent>
+                        <PopoverContent className="w-[min(17rem,calc(100vw-1rem))]">
                             <Contents headings={headings} onJump={id => {
                                 setContentsOpen(false);
                                 document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -145,32 +146,11 @@ export function Share() {
             />
             <div className="flex min-h-0 flex-1">
                 {sidebar && data && (
-                    <aside style={{ width }} className="relative shrink-0 border-r bg-popover max-lg:absolute max-lg:top-14 max-lg:bottom-0 max-lg:left-0 max-lg:z-30 max-lg:w-[80%]! max-lg:max-w-[300px]">
+                    <ResizableSidebar side="left" initial={256} className="relative border-r bg-popover max-lg:absolute max-lg:top-14 max-lg:bottom-0 max-lg:left-0 max-lg:z-30 max-lg:w-[80%]! max-lg:max-w-[300px]">
                         <div className="h-full overflow-y-auto p-2">
                             <Branch tree={tree} parent={null} depth={0} selected={data.note?.id} open={id => { setParams({ file: String(id) }); if (innerWidth < 1024) setSidebar(false); }} />
                         </div>
-                        <div
-                            role="separator" aria-label="Resize notes sidebar" aria-orientation="vertical" tabIndex={0}
-                            aria-valuemin={180} aria-valuemax={480} aria-valuenow={width}
-                            className="absolute inset-y-0 -right-1 z-10 w-2 cursor-col-resize touch-none select-none hover:bg-muted-foreground/30 focus-visible:bg-muted-foreground/30 max-lg:hidden"
-                            onPointerDown={e => {
-                                if (e.button !== 0 || !e.isPrimary) return;
-                                e.preventDefault();
-                                e.currentTarget.setPointerCapture(e.pointerId);
-                                drag.current = { pointer: e.pointerId, offset: width - e.clientX };
-                            }}
-                            onPointerMove={e => {
-                                if (drag.current?.pointer === e.pointerId) resize(e.clientX + drag.current.offset);
-                            }}
-                            onLostPointerCapture={() => { drag.current = null; }}
-                            onDoubleClick={() => setWidth(256)}
-                            onKeyDown={e => {
-                                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-                                e.preventDefault();
-                                resize(width + (e.key === 'ArrowLeft' ? -16 : 16));
-                            }}
-                        />
-                    </aside>
+                    </ResizableSidebar>
                 )}
                 <main ref={main} className="page-scroll min-w-0 flex-1 overflow-y-auto">
                     <div className="mx-auto flex min-h-full w-full">
@@ -186,7 +166,9 @@ export function Share() {
                                 <article
                                     className="note prose prose-neutral dark:prose-invert max-w-none pb-24"
                                     onClick={event => {
-                                        const href = (event.target as HTMLElement).closest('a')?.getAttribute('href');
+                                        const anchor = (event.target as HTMLElement).closest('a');
+                                        if (anchor?.hasAttribute('download')) return;
+                                        const href = anchor?.getAttribute('href');
                                         if (!href || !data?.note) return;
                                         const target = resolve(tree, data.note.id, href);
                                         if (target?.kind === 'note') { event.preventDefault(); setParams({ file: String(target.id) }); }

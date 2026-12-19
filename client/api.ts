@@ -9,7 +9,7 @@ export class ApiError extends Error {
     }
 }
 
-export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; form?: FormData; quiet?: boolean } = {}): Promise<T> {
+export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; form?: FormData; quiet?: boolean; signal?: AbortSignal } = {}): Promise<T> {
     // A GET started early (see `prefetch`) is reused once.
     const early = !init.method && !init.body && !init.form ? prefetched.get(path) : undefined;
     if (early) {
@@ -21,6 +21,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
         headers: init.form ? undefined : { 'Content-Type': 'application/json' },
         body: init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
         credentials: 'same-origin',
+        signal: init.signal,
     });
     if (response.status === 401 || response.redirected) {
         // The Access session expired: reload to sign in again.

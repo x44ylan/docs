@@ -5,9 +5,12 @@ import { Extension, Node as TiptapNode, type AnyExtension, type Editor, type Ran
 import { CodeBlockLowlight } from '@tiptap/extension-code-block-lowlight';
 import Heading from '@tiptap/extension-heading';
 import Image from '@tiptap/extension-image';
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { Plugin, PluginKey, TextSelection, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import Suggestion, { type SuggestionProps } from '@tiptap/suggestion';
+import { toast } from 'sonner';
+import { ApiError } from '../api.ts';
+import { imageFrame, resizeHandle } from './image.ts';
 import { extensions as shared, slug, starterKit } from '../../shared/schema.ts';
 import { createLazyLowlight } from './lowlight.ts';
 import { preview } from './preview.ts';
@@ -157,9 +160,25 @@ function codeBlock(onHighlight: () => void) {
 // Images and attachments resolve through the API relative to the note.
 const image = (src: (href: string) => string) =>
     Image.extend({
-        renderHTML({ HTMLAttributes }) {
-            const raw = String(HTMLAttributes.src ?? '');
-            return ['img', { ...HTMLAttributes, src: /^(https?:|data:)/.test(raw) ? raw : src(raw), loading: 'lazy' }];
+        // Keep resolved API URLs and download controls out of clipboard HTML.
+        addNodeView() {
+            return props => {
+                const { HTMLAttributes } = props;
+                const raw = String(HTMLAttributes.src ?? '');
+                const img = document.createElement('img');
+                for (const attr of ['alt', 'title', 'width', 'height']) {
+                    if (HTMLAttributes[attr] != null) img.setAttribute(attr, String(HTMLAttributes[attr]));
+                }
+                img.loading = 'lazy';
+                const external = /^(https?:|data:)/i.test(raw);
+                img.src = external ? raw : src(raw);
+                const dom = imageFrame(img, external ? undefined : raw);
+                dom.append(resizeHandle(img, props));
+                return {
+                    dom,
+                    stopEvent: event => event.target instanceof Element && !!event.target.closest('a[download], .image-resize'),
+                };
+            };
         },
     }).configure({ inline: true });
 
@@ -396,16 +415,37 @@ export const pickFile = (accept = '') =>
     });
 
 export async function insertFiles(editor: Editor, files: File[], upload: (file: File) => Promise<{ src: string; name: string; image: boolean }>, at?: number) {
-    for (const file of files) {
-        const done = await upload(file).catch(() => undefined);
-        if (!done) continue;
-        const content = done.image
-            ? { type: 'image', attrs: { src: done.src, alt: done.name } }
-            : { type: 'text', text: done.name, marks: [{ type: 'link', attrs: { href: done.src } }] };
-        const chain = editor.chain().focus();
-        (at !== undefined ? chain.insertContentAt(at, content) : chain.insertContent(content)).insertContent(' ').run();
-        at = undefined;
+    if (!files.length || editor.isDestroyed || !editor.isEditable) return;
+    const { selection, schema } = editor.state;
+    let start = editor.utils.createMappablePosition(at ?? selection.from);
+    let end = editor.utils.createMappablePosition(at ?? selection.to);
+    const track = ({ transaction }: { transaction: Transaction }) => {
+        if (!transaction.docChanged) return;
+        start = editor.utils.getUpdatedPosition(start, transaction).position;
+        end = editor.utils.getUpdatedPosition(end, transaction).position;
+    };
+    const content = [];
+    editor.on('transaction', track);
+    try {
+        for (const file of files) {
+            if (editor.isDestroyed) return;
+            try {
+                const done = await upload(file);
+                const node = done.image
+                    ? schema.nodes.image.create({ src: done.src, alt: done.name })
+                    : schema.text(done.name, [schema.marks.link.create({ href: done.src })]);
+                content.push(node, schema.text(' '));
+            } catch (error) {
+                if (!(error instanceof ApiError)) toast.error(`Could not upload ${file.name || 'file'}.`);
+            }
+        }
+    } finally {
+        editor.off('transaction', track);
     }
+    if (!content.length || editor.isDestroyed || !editor.isEditable) return;
+    // One replacement: inserting the space separately can overwrite the selected image.
+    editor.view.dispatch(editor.state.tr.replaceWith(start.position, end.position, content));
+    if (at !== undefined) editor.view.focus();
 }
 
 const Uploads = (upload: (file: File) => Promise<{ src: string; name: string; image: boolean }>) =>
@@ -581,7 +621,7 @@ export function editorExtensions(options: {
                             click(_view, event) {
                                 const anchor = (event.target as HTMLElement).closest('a');
                                 const href = anchor?.getAttribute('href');
-                                if (!href || event.button !== 0 || !options.openLink(href)) return false;
+                                if (!href || anchor?.hasAttribute('download') || event.button !== 0 || !options.openLink(href)) return false;
                                 event.preventDefault();
                                 return true;
                             },
@@ -589,7 +629,7 @@ export function editorExtensions(options: {
                         handleClick(_view, _pos, event) {
                             const anchor = (event.target as HTMLElement).closest('a');
                             const href = anchor?.getAttribute('href');
-                            if (!href || event.button !== 0) return false;
+                            if (!href || anchor?.hasAttribute('download') || event.button !== 0) return false;
                             if (options.openLink(href)) { event.preventDefault(); return true; }
                             if (/^https?:/i.test(href)) { event.preventDefault(); window.open(href, '_blank', 'noopener'); return true; }
                             return false;

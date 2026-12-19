@@ -2,6 +2,8 @@
 // through here so SQLite, the Markdown mirror and the search index agree.
 import { mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
+import type { JSONContent } from '@tiptap/core';
+import { markdown } from '../shared/schema.ts';
 import { all, blobsDir, filesDir, get, HttpError, run, tx } from './db.ts';
 import type { User } from './auth.ts';
 
@@ -116,29 +118,28 @@ function rebuildMirror(vaultId: number) {
 
 // --- Links -----------------------------------------------------------------
 
-// Vault links are absolute (`/A/B.md`) or relative to the note's folder.
-export function resolveLink(fromId: number, href: string): Node | undefined {
+// Resolve notes and attachments the same way for downloads and link rewrites.
+export function resolvePath(vaultId: number, fromId: number | null, href: string): Node | undefined {
     if (/^[a-z][a-z0-9+.-]*:|^\/\/|^#/i.test(href)) return;
     let target = href.split('#')[0];
-    try { target = decodeURI(target); } catch { /* keep raw */ }
-    if (!target.endsWith('.md')) return;
-    const from = node(fromId)!;
-    const full = posix.normalize(target.startsWith('/') ? target : posix.join(posix.dirname(path(fromId)), target));
-    const parts = full.split('/').filter(Boolean);
+    try { target = decodeURIComponent(target); } catch { /* keep raw */ }
+    const base = fromId && !target.startsWith('/') ? posix.dirname(path(fromId)) : '/';
+    const parts = posix.resolve(base, target).split('/').filter(Boolean);
+    const leaf = parts.pop();
+    if (!leaf) return;
+    const ext = posix.extname(leaf).slice(1).toLowerCase();
+    if (!ext) return;
     let parent: number | null = null;
-    let found: Node | undefined;
-    for (const [i, part] of parts.entries()) {
-        const last = i === parts.length - 1;
-        const name = last ? part.replace(/\.md$/, '') : part;
-        found = get<Node>(
-            `select ${columns} from nodes where vault_id = ? and parent_id is ? and name = ? collate nocase and deleted_at is null
-             order by kind = ? desc limit 1`,
-            from.vault_id, parent, name, last ? 'note' : 'folder',
-        );
-        if (!found || (last && found.kind !== 'note')) return;
+    for (const part of parts) {
+        const found: { id: number } | undefined = get(
+            `select id from nodes where vault_id = ? and parent_id is ? and kind != 'file' and name = ? collate nocase
+             and deleted_at is null order by kind = 'folder' desc limit 1`, vaultId, parent, part);
+        if (!found) return;
         parent = found.id;
     }
-    return found;
+    return get<Node>(`select ${columns} from nodes where vault_id = ? and parent_id is ? and name = ? collate nocase
+        and kind = ? and ext is ? and deleted_at is null`, vaultId, parent, leaf.slice(0, -ext.length - 1),
+        ext === 'md' ? 'note' : 'file', ext === 'md' ? null : ext);
 }
 
 const hrefs = (markdown: string) => [...markdown.matchAll(/\]\(<?([^)>\s]+(?: [^)">]*?)?)>?(?:\s+"[^"]*")?\)/g)].map(m => m[1]);
@@ -147,7 +148,8 @@ export function indexNote(id: number, markdown: string) {
     const note = node(id)!;
     run('delete from links where source_id = ?', id);
     for (const href of hrefs(markdown)) {
-        const target = resolveLink(id, href);
+        if (!/\.md(?:#|$)/i.test(href)) continue;
+        const target = resolvePath(note.vault_id, id, href);
         if (target && target.id !== id) run('insert or ignore into links (source_id, target_id) values (?, ?)', id, target.id);
     }
     run('delete from search where node_id = ?', id);
@@ -163,37 +165,60 @@ export const backlinks = (id: number) =>
 // Renames and moves change paths. Record what every affected link resolves to
 // beforehand, then rewrite the hrefs that no longer reach the same note.
 export type LinkRecord = { source: number; href: string; target: number };
-export function captureLinks(id: number): LinkRecord[] {
-    const moved = subtree(id);
-    const marks = moved.map(() => '?').join(',');
-    const sources = all<{ id: number }>(
-        `select distinct source_id id from links where target_id in (${marks}) or source_id in (${marks})`,
-        ...moved, ...moved,
-    );
-    return sources.flatMap(({ id: source }) =>
-        hrefs(markdownOf(source)).flatMap(href => {
-            const target = resolveLink(source, href);
-            return target ? [{ source, href, target: target.id }] : [];
-        }),
-    );
+export function captureLinks(vaultId: number, id: number, live: Map<number, string>): LinkRecord[] {
+    // The backlink index only covers notes. Moving a file (or its parent) also
+    // needs incoming attachment links, including those in pre-existing vaults.
+    const ids = subtree(id);
+    const moved = new Set(ids);
+    const sources = all<{ id: number; markdown: string }>(
+        `with moved(id) as (select value from json_each(?))
+         select n.id, d.markdown from nodes n join docs d on n.id = d.node_id
+         where n.vault_id = ? and n.deleted_at is null and
+            (n.id in moved or n.id in (select source_id from links where target_id in moved)
+             or exists (select 1 from nodes where id in moved and kind = 'file'))
+            and instr(d.markdown, '](') > 0`, JSON.stringify(ids), vaultId);
+    for (const row of sources) if (!live.has(row.id)) live.set(row.id, row.markdown);
+    const records: LinkRecord[] = [];
+    for (const [source, text] of live) {
+        for (const href of new Set(hrefs(text))) {
+            const target = resolvePath(vaultId, source, href);
+            if (target && (moved.has(source) || moved.has(target.id))) records.push({ source, href, target: target.id });
+        }
+    }
+    return records;
 }
 
-export function brokenLinks(records: LinkRecord[]) {
+export function brokenLinks(vaultId: number, records: LinkRecord[]) {
     const changes = new Map<number, Map<string, string>>();
     for (const { source, href, target } of records) {
-        if (resolveLink(source, href)?.id === target || node(source)?.deleted_at) continue;
+        if (resolvePath(vaultId, source, href)?.id === target) continue;
         const next = path(target);
         const hash = href.includes('#') ? href.slice(href.indexOf('#')) : '';
         const map = changes.get(source) ?? new Map<string, string>();
-        map.set(href, (/%[0-9a-f]{2}/i.test(href) ? encodeURI(next) : next) + hash);
+        map.set(href, encodePath(next) + hash);
         changes.set(source, map);
     }
     return changes;
 }
 
-export const replaceHrefs = (markdown: string, map: Map<string, string>) =>
-    markdown.replace(/\]\((<?)([^)>\s]+(?: [^)">]*?)?)(>?(?:\s+"[^"]*")?\))/g, (match, open, href, close) =>
-        map.has(href) ? `](${open}${map.get(href)}${close}` : match);
+export const encodePath = (path: string) => encodeURI(path).replaceAll('#', '%23').replaceAll('(', '%28').replaceAll(')', '%29');
+
+// Change only real links and image nodes, never matching text inside a code sample.
+export function replaceHrefs(text: string, map: Map<string, string>) {
+    const doc = markdown.parse(text);
+    let changed = false;
+    function visit(node: JSONContent) {
+        const key = node.type === 'image' ? 'src' : node.type === 'link' ? 'href' : null;
+        if (key && node.attrs && map.has(node.attrs[key])) {
+            node.attrs[key] = map.get(node.attrs[key]);
+            changed = true;
+        }
+        node.marks?.forEach(visit);
+        node.content?.forEach(visit);
+    }
+    visit(doc);
+    return changed ? markdown.serialize(doc) : text;
+}
 
 // --- Notes -----------------------------------------------------------------
 
@@ -235,23 +260,13 @@ export function create(vaultId: number, parentId: number | null, kind: Exclude<K
     return node(id)!;
 }
 
-export function rename(id: number, rawName: unknown) {
-    const current = liveNode(id);
+export function relocate(current: Node, parentId: number | null, rawName: unknown) {
+    const { id, vault_id, kind } = current;
     return tx(() => {
-        const name = freeName(current.vault_id, current.parent_id, current.kind, cleanName(rawName), id);
-        run(`update nodes set name = ?, updated_at = datetime('now') where id = ?`, name, id);
-        if (current.kind === 'note') indexNote(id, markdownOf(id));
-        return node(id)!;
-    });
-}
-
-export function move(id: number, parentId: number | null) {
-    const current = liveNode(id);
-    return tx(() => {
-        assertParent(current.vault_id, parentId, id);
-        const name = freeName(current.vault_id, parentId, current.kind, current.name, id);
+        assertParent(vault_id, parentId, id);
+        const name = freeName(vault_id, parentId, kind, cleanName(rawName), id);
         run(`update nodes set reading_position = case when parent_id is ? then reading_position end, parent_id = ?, name = ?, updated_at = datetime('now') where id = ?`, parentId, parentId, name, id);
-        return node(id)!;
+        if (kind === 'note') indexNote(id, markdownOf(id));
     });
 }
 
@@ -294,12 +309,10 @@ export function restore(id: number) {
         const parent = root.parent_id ? node(root.parent_id) : undefined;
         const parentId = parent && !parent.deleted_at ? parent.id : null;
         const name = freeName(root.vault_id, parentId, root.kind, root.name, id);
-        for (const nodeId of all<{ id: number }>('select id from nodes where trash_root = ?', id).map(row => row.id)) {
-            run('update nodes set deleted_at = null, deleted_by = null, trash_root = null where id = ?', nodeId);
-            const markdown = get<{ markdown: string }>('select markdown from docs where node_id = ?', nodeId)?.markdown;
-            if (markdown !== undefined) indexNote(nodeId, markdown);
-        }
+        const restored = all<{ id: number }>(`select id from nodes where trash_root = ? and kind = 'note'`, id);
+        run('update nodes set deleted_at = null, deleted_by = null, trash_root = null where trash_root = ?', id);
         run('update nodes set parent_id = ?, name = ? where id = ?', parentId, name, id);
+        for (const note of restored) indexNote(note.id, markdownOf(note.id));
         return node(id)!;
     });
 }

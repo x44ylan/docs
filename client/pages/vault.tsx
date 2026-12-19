@@ -13,13 +13,14 @@ import { NoteNavigation } from '../components/note-navigation.tsx';
 import { Contents, PageOutline } from '../components/contents.tsx';
 import { FindBar, headingsOf, HistoryDialog, ShareDialog, TrashDialog } from '../components/panels.tsx';
 import { Sidebar } from '../components/sidebar.tsx';
+import { ResizableSidebar } from '../components/resizable-sidebar.tsx';
 import { Toolbar } from '../components/toolbar.tsx';
 import { refreshAnchors } from '../editor/extensions.ts';
 import { NoteView, type Presence } from '../editor/note.tsx';
 import { watchVault } from '../editor/sync.ts';
 import { ancestors, buildTree, isInside, pathOf, resolve } from '../tree.ts';
 import { title, useTheme } from '../theme.ts';
-import { Button, cn, Dialog, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Popover, PopoverContent, PopoverTrigger } from '../ui.tsx';
+import { Button, cn, Dialog, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../ui.tsx';
 
 const useWide = (query = '(min-width: 1024px)') => {
     const [wide, setWide] = useState(() => matchMedia(query).matches);
@@ -50,6 +51,10 @@ const warm = (vaultId: number, id: number) => {
 
 export function VaultPage() {
     const vaultId = Number(useParams().vault);
+    return <Vault key={vaultId} vaultId={vaultId} />;
+}
+
+function Vault({ vaultId }: { vaultId: number }) {
     const [params, setParams] = useSearchParams();
     const navigate = useNavigate();
     const wide = useWide();
@@ -57,7 +62,7 @@ export function VaultPage() {
     const { dark, toggle: toggleTheme } = useTheme();
     const [vault, setVault] = useState<Vault | undefined>(() => cached(`vault:${vaultId}`));
     const [user, setUser] = useState<User | undefined>(() => cached('user'));
-    const [note, setNote] = useState<Note>();
+    const [loaded, setNote] = useState<Note>();
     const [editor, setEditor] = useState<Editor | null>(null);
     const [people, setPeople] = useState<Presence>([]);
     const [online, setOnline] = useState(true);
@@ -74,19 +79,23 @@ export function VaultPage() {
     const [sidebar, setSidebar] = useState(() => params.has('sidebar') ? params.get('sidebar') === 'open' : matchMedia('(min-width: 1024px)').matches);
     const [tools, setTools] = useState(false);
     const [finding, setFinding] = useState(false);
-    const [panel, setPanel] = useState<'share' | 'history' | 'trash' | 'palette' | 'vaults' | null>(null);
+    const [panel, setPanel] = useState<'share' | 'history' | 'trash' | 'palette' | 'vaults' | 'contents' | null>(null);
     const [naming, setNaming] = useState<{ title: string; value: string; submit: (name: string) => Promise<void> } | null>(null);
-    const [, refreshHeadings] = useState(0);
+    const [revision, refreshHeadings] = useState(0);
     const main = useRef<HTMLElement>(null);
 
     const fileId = Number(params.get('file')) || null;
-    const firstLoad = useRef(true);
+    // Never leave another note editable while waiting for an uncached one.
+    const note = loaded?.id === fileId ? loaded : undefined;
+    const pinned = note && vault?.pins.includes(note.id);
+    const latest = useRef(0);
     const fresh = useRef<number | null>(null);
     const tree = useMemo(() => buildTree(vault?.nodes ?? []), [vault]);
 
-    const loadVault = useCallback(async () => {
-        const next = await api<Vault & { open?: Note; user: User }>(`/vaults/${vaultId}${firstLoad.current && !fileId ? '?open' : ''}`);
-        firstLoad.current = false;
+    const loadVault = useCallback(async (withMain = false) => {
+        const request = ++latest.current;
+        const next = await api<Vault & { open?: Note; user: User }>(`/vaults/${vaultId}${withMain ? '?open' : ''}`);
+        if (request !== latest.current) return;
         if (next.open) { remember(next.open); fresh.current = next.open.id; }
         setUser(current => (current?.id === next.user.id && current.name === next.user.name ? current : next.user));
         cache('user', next.user);
@@ -96,29 +105,39 @@ export function VaultPage() {
     }, [vaultId]);
 
     useEffect(() => {
-        void loadVault().then(next => {
-            if (!fileId && next.main) setParams({ file: String(next.main) }, { replace: true });
-        }).catch(() => navigate('/', { replace: true }));
-        return watchVault(vaultId, () => void loadVault());
-    }, [vaultId]);
+        let active = true;
+        void loadVault(!fileId).then(next => {
+            if (active && !fileId && next?.main && !new URLSearchParams(location.search).has('file')) {
+                setParams(prev => { prev.set('file', String(next.main)); return prev; }, { replace: true });
+            }
+        }).catch(() => { if (active) navigate('/', { replace: true }); });
+        const stop = watchVault(vaultId, () => void loadVault().catch(() => undefined));
+        return () => { active = false; stop(); };
+    }, [vaultId, loadVault]);
 
     // Open the selected note. Recently opened notes paint from memory at once;
     // the API response then refreshes metadata (the live editor syncs content).
     useEffect(() => {
         if (!fileId) return setNote(undefined);
         let alive = true;
-        const hit = recent.get(fileId);
+        const cachedNote = recent.get(fileId);
+        const hit = cachedNote?.vault_id === vaultId ? cachedNote : undefined;
         if (hit) { setNote(hit); main.current?.scrollTo(0, 0); }
         // Fresh from the vault response (`?open`): no second request.
         if (hit && fresh.current === fileId) { fresh.current = null; return; }
         void api<Note>(`/vaults/${vaultId}/nodes/${fileId}`, { quiet: true })
             .then(next => {
-                remember(next);
                 if (!alive) return;
+                if (next.kind !== 'note') { setParams({}, { replace: true }); return; }
+                remember(next);
                 if (hit) setNote(current => (current?.id === next.id ? { ...next, markdown: current.markdown } : current));
                 else { setNote(next); main.current?.scrollTo(0, 0); }
             })
-            .catch(() => alive && setParams({}, { replace: true }));
+            .catch(() => {
+                if (!alive) return;
+                toast.error('Could not open this note.');
+                setParams({}, { replace: true });
+            });
         return () => { alive = false; };
     }, [vaultId, fileId]);
     // Warm the open note's sub-notes (what tables and lists usually link to).
@@ -145,6 +164,10 @@ export function VaultPage() {
     }, [editor]);
 
     const open = (node: TreeNode | number) => {
+        if (typeof node !== 'number' && node.kind === 'file') {
+            window.open(fileUrl(pathOf(tree, node.id)), '_blank', 'noopener');
+            return;
+        }
         const id = typeof node === 'number' ? node : node.id;
         setTools(false);
         setFinding(false);
@@ -208,7 +231,6 @@ export function VaultPage() {
     };
     const pin = async (node: TreeNode, on: boolean) => {
         await api(`/vaults/${vaultId}/nodes/${node.id}/pin`, { method: on ? 'PUT' : 'DELETE' });
-        if (note?.id === node.id) setNote({ ...note, pinned: on });
         await loadVault();
     };
     const copyMarkdown = async () => {
@@ -228,7 +250,7 @@ export function VaultPage() {
         return () => removeEventListener('keydown', key);
     }, [note]);
 
-    const headings = headingsOf(editor);
+    const headings = useMemo(() => headingsOf(editor), [editor, revision]);
     // Vault / Parent / Note: the vault opens its main note, notes open, folders don't.
     const crumbs: Crumb[] = !vault ? [] : !note || note.id === vault.main
         ? [{ label: note?.name ?? vault.name }]
@@ -262,14 +284,11 @@ export function VaultPage() {
                         <MenuItem onSelect={() => setPanel('palette')}><IconSearch />Search notes</MenuItem>
                         <MenuItem onSelect={() => setFinding(true)}><IconFileSearch />Find in note</MenuItem>
                         {!outlineWide && headings.length >= 2 && (
-                            <Popover>
-                                <PopoverTrigger asChild><MenuItem onSelect={event => event.preventDefault()}><IconListDetails />Contents</MenuItem></PopoverTrigger>
-                                <PopoverContent side="left"><Contents headings={headings} onJump={id => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })} /></PopoverContent>
-                            </Popover>
+                            <MenuItem onSelect={() => setPanel('contents')}><IconListDetails />Contents</MenuItem>
                         )}
                         <MenuSeparator />
                         <MenuItem onSelect={() => create(note.id, 'note')}><IconFilePlus />New sub-note</MenuItem>
-                        <MenuItem onSelect={() => void pin(note, !note.pinned)}>{note.pinned ? <IconPinnedOff /> : <IconPin />}{note.pinned ? 'Unpin' : 'Pin'}</MenuItem>
+                        <MenuItem onSelect={() => void pin(note, !pinned)}>{pinned ? <IconPinnedOff /> : <IconPin />}{pinned ? 'Unpin' : 'Pin'}</MenuItem>
                         <MenuItem onSelect={() => setPanel('history')}><IconHistory />History</MenuItem>
                     </>}
                     <MenuSeparator />
@@ -317,12 +336,12 @@ export function VaultPage() {
             />
             <div className="relative flex min-h-0 flex-1">
                 {!wide && sidebar && <div className="fixed inset-0 z-20 bg-background/60" onClick={() => setSidebar(false)} />}
-                <aside
+                <ResizableSidebar side="left" initial={240}
                     aria-hidden={!sidebar}
                     inert={!sidebar}
                     className={cn(
-                        'z-30 shrink-0 border-r bg-popover transition-[transform,width] duration-200 print:hidden',
-                        wide ? (sidebar ? 'w-60' : 'w-0 overflow-hidden border-r-0') : cn('absolute inset-y-0 left-0 w-[80%] max-w-[300px]', sidebar ? 'translate-x-0' : '-translate-x-full'),
+                        'z-30 border-r bg-popover transition-transform duration-200',
+                        wide ? (sidebar ? 'relative' : 'hidden') : cn('absolute inset-y-0 left-0 w-[80%]! max-w-[300px]', sidebar ? 'translate-x-0' : '-translate-x-full'),
                     )}
                 >
                     {vault && (
@@ -335,7 +354,7 @@ export function VaultPage() {
                             actions={{ open, warm: node => node.kind === 'note' && warm(vaultId, node.id), create, rename, remove: node => void remove(node), move: (node, parent) => void move(node, parent), pin: (node, on) => void pin(node, on), trash: () => setPanel('trash') }}
                         />
                     )}
-                </aside>
+                </ResizableSidebar>
                 <main ref={main} className="page-scroll min-w-0 flex-1 overflow-y-auto">
                     <div className="flex min-h-full w-full">
                         <div className="@container min-w-0 flex-1">
@@ -355,7 +374,9 @@ export function VaultPage() {
                                         onPresence={setPeople}
                                         onStatus={setOnline}
                                     />
-                                ) : vault && !fileId && (
+                                ) : fileId ? (
+                                    <p role="status" className="text-sm text-muted-foreground">Loading note…</p>
+                                ) : vault && (
                                     <div className="flex h-[60dvh] flex-col items-center justify-center gap-4">
                                         <p className="text-sm text-muted-foreground">Select a note</p>
                                         <Button variant="outline" onClick={() => create(null, 'note')}><IconFilePlus />New note</Button>
@@ -374,6 +395,12 @@ export function VaultPage() {
                     <Input autoFocus aria-label="Name" maxLength={255} value={naming?.value ?? ''} onChange={event => naming && setNaming({ ...naming, value: event.target.value })} />
                     <Button type="submit">Save</Button>
                 </form>
+            </Dialog>
+            <Dialog title="Contents" open={panel === 'contents'} onOpenChange={value => setPanel(value ? 'contents' : null)} className="max-w-sm">
+                <Contents headings={headings} onJump={id => {
+                    setPanel(null);
+                    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }} />
             </Dialog>
             <ShareDialog vaultId={vaultId} open={panel === 'share'} onOpenChange={value => setPanel(value ? 'share' : null)} />
             <TrashDialog vaultId={vaultId} open={panel === 'trash'} onOpenChange={value => setPanel(value ? 'trash' : null)} onRestored={() => void loadVault()} />

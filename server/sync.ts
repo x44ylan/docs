@@ -13,7 +13,7 @@ import * as Y from 'yjs';
 import { markdown, schema } from '../shared/schema.ts';
 import { assertAccess, assertion, identify, type User } from './auth.ts';
 import { get, HttpError, run } from './db.ts';
-import { liveNode, markdownOf, saveMarkdown, snapshot } from './notes.ts';
+import { liveNode, markdownOf, node, saveMarkdown, snapshot } from './notes.ts';
 
 type Context = { user: User; source?: 'web' | 'mcp' | 'restore' };
 const field = 'default';
@@ -84,6 +84,18 @@ export const hocuspocus = new Hocuspocus<Context>({
         if (kind === 'note') snapshotNow(id);
     },
 });
+
+// The database may be up to one autosave behind when a user moves a note.
+export function openNotes(vaultId: number) {
+    const current = new Map<number, string>();
+    for (const [name, doc] of hocuspocus.documents) {
+        const { kind, id } = parse(name);
+        if (kind !== 'note') continue;
+        const entry = node(id);
+        if (entry?.vault_id === vaultId && !entry.deleted_at) current.set(id, toMarkdown(doc));
+    }
+    return current;
+}
 
 // Server-side edit (MCP, restore, link rewrite): applied as a normal edit so
 // open editors see it live. `change` receives the current Markdown.

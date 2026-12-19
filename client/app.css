@@ -102,6 +102,31 @@
 .note pre { background: var(--secondary) !important; color: var(--foreground) !important; border-radius: var(--radius); }
 .dark .note pre { background: #070708 !important; }
 .note img { border-radius: 4px; display: inline; }
+.note .note-image {
+    display: inline-block; position: relative; vertical-align: middle; max-width: 100%;
+    min-width: min(5rem, 100%); min-height: 2.25rem;
+}
+.note .note-image img { display: block; margin: 0; max-width: 100%; height: auto; }
+.note .note-image.ProseMirror-selectednode { outline: 2px solid var(--ring); border-radius: 4px; }
+.note .note-image a[download] {
+    position: absolute; top: min(6px, 50% - 1.125rem); right: 6px; display: grid; place-items: center;
+    width: 2.25rem; height: 2.25rem; border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--popover); color: var(--popover-foreground); box-shadow: 0 1px 4px #0002;
+}
+.note .image-resize {
+    position: absolute; bottom: -8px; right: -8px; width: 28px; height: 28px; display: grid; place-items: center;
+    cursor: nwse-resize; touch-action: none; user-select: none;
+}
+.note .image-resize::after {
+    content: ''; width: 13px; height: 13px; border: 2px solid var(--popover); border-radius: 4px;
+    background: var(--popover-foreground); box-shadow: 0 1px 4px #0004;
+}
+.note .ProseMirror[contenteditable=false] .image-resize { display: none; }
+.note .note-image:has(.image-resize:active) { outline: 2px solid var(--ring); border-radius: 4px; }
+@media (hover: hover) and (pointer: fine) {
+    .note .note-image:not(:hover, :focus-within, :active, .ProseMirror-selectednode) :is(a[download], .image-resize) { opacity: 0; pointer-events: none; }
+}
+@media print { .note .note-image :is(a[download], .image-resize) { display: none; } }
 .note table p { margin: 0; }
 /* Wide tables scroll inside themselves, so the page never moves sideways. */
 .note table { display: block; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }

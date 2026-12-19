@@ -9,6 +9,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { extensions as schemaExtensions, markdown } from '../../shared/schema.ts';
 import { api, type Note, type User } from '../api.ts';
+import { isImageFile } from '../tree.ts';
 import { cn } from '../ui.tsx';
 import { commands, editorExtensions, type Command, type MenuState, type NoteLink } from './extensions.ts';
 import { colorFor, openNote, type Session } from './sync.ts';
@@ -117,9 +118,12 @@ function Live({ note, session, user, editable, links, file, openLink, linkExists
                 rehighlight: () => rerender(n => n + 1),
                 upload: async upload => {
                     const form = new FormData();
-                    form.set('file', upload);
+                    // Clipboard files can have a MIME type but no filename extension.
+                    const format = /^image\/(png|jpeg|gif|webp|avif)$/.exec(upload.type)?.[1];
+                    const name = upload.name || 'image';
+                    form.set('file', upload, format && !/\.[a-z0-9]+$/i.test(name) ? `${name}.${format}` : name);
                     const done = await api<{ src: string; name: string }>(`/vaults/${note.vault_id}/nodes/${note.id}/files`, { form });
-                    return { ...done, image: upload.type.startsWith('image/') };
+                    return { ...done, image: isImageFile(done.src) };
                 },
             }),
         ], [session]);

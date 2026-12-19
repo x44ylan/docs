@@ -8,7 +8,7 @@ import { assertAccess, assertion, identify, type User } from './auth.ts';
 import { all, blobsDir, filesDir, get, HttpError, run, tx } from './db.ts';
 import { fileResponse } from './file-response.ts';
 import * as notes from './notes.ts';
-import { disconnect, edit, treeChanged } from './sync.ts';
+import { disconnect, edit, openNotes, treeChanged } from './sync.ts';
 
 type Env = { Bindings: { authenticatedUser?: User }; Variables: { user: User } };
 export const api = new Hono<Env>();
@@ -47,19 +47,6 @@ const nullableId = (value: unknown) => {
     if (!Number.isSafeInteger(value) || (value as number) < 1) throw new HttpError(400, 'Invalid parent.');
     return value as number;
 };
-
-// Renames and moves change paths: rewrite affected links live, then refresh
-// the mirror and tell open clients.
-async function relocate(vaultId: number, nodeId: number, user: User, change: () => void) {
-    const records = notes.captureLinks(nodeId);
-    change();
-    for (const [source, map] of notes.brokenLinks(records)) {
-        await edit(source, user, 'web', text => notes.replaceHrefs(text, map));
-    }
-    for (const record of records) notes.indexNote(record.source, notes.markdownOf(record.source));
-    notes.mirrorVault(vaultId);
-    treeChanged(vaultId);
-}
 
 // --- Home ------------------------------------------------------------------
 
@@ -210,12 +197,16 @@ api.post('/vaults/:vault/nodes', async c => {
 api.get('/vaults/:vault/nodes/:node', c => c.json(noteJson(noteIn(c), c.get('user'))));
 
 api.patch('/vaults/:vault/nodes/:node', async c => {
-    const found = noteIn(c);
     const input = await body<{ name?: unknown; parent_id?: unknown }>(c);
-    await relocate(found.vault_id, found.id, c.get('user'), () => {
-        if ('parent_id' in input) notes.move(found.id, nullableId(input.parent_id));
-        if ('name' in input) notes.rename(found.id, input.name);
-    });
+    const found = noteIn(c);
+    const parent = 'parent_id' in input ? nullableId(input.parent_id) : found.parent_id;
+    const records = notes.captureLinks(found.vault_id, found.id, openNotes(found.vault_id));
+    notes.relocate(found, parent, 'name' in input ? input.name : found.name);
+    for (const [source, map] of notes.brokenLinks(found.vault_id, records)) {
+        await edit(source, c.get('user'), 'web', text => notes.replaceHrefs(text, map));
+    }
+    notes.mirrorVault(found.vault_id);
+    treeChanged(found.vault_id);
     return c.json(notes.node(found.id));
 });
 
@@ -289,23 +280,7 @@ export const blob = (nodeId: number) => join(blobsDir, String(nodeId));
 
 // Files referenced from a note resolve relative to the note, like links.
 export function fileAt(vaultId: number, fromId: number | null, href: string) {
-    let target = href;
-    try { target = decodeURIComponent(href); } catch { /* raw */ }
-    const base = fromId ? posix.dirname(notes.path(fromId)) : '/';
-    const parts = posix.normalize(target.startsWith('/') ? target : posix.join(base, target)).split('/').filter(Boolean);
-    let parent: number | null = null;
-    let found: notes.Node | undefined;
-    for (const [i, part] of parts.entries()) {
-        const last = i === parts.length - 1;
-        const ext = last ? extname(part).slice(1).toLowerCase() : '';
-        found = last
-            ? get<notes.Node>(`select * from nodes where vault_id = ? and parent_id is ? and kind = 'file' and name = ? collate nocase and ext = ? and deleted_at is null`,
-                vaultId, parent, part.slice(0, part.length - ext.length - 1), ext)
-            : get<notes.Node>(`select * from nodes where vault_id = ? and parent_id is ? and kind != 'file' and name = ? collate nocase and deleted_at is null order by kind = 'folder' desc`,
-                vaultId, parent, part);
-        if (!found) return;
-        parent = found.id;
-    }
+    const found = notes.resolvePath(vaultId, fromId, href);
     return found?.kind === 'file' && existsSync(blob(found.id)) ? found : undefined;
 }
 
@@ -325,9 +300,9 @@ api.get('/vaults/:vault/files', c => {
     return sendFile(c, file);
 });
 
-// Upload into the note's sub-note folder; returns the relative path to insert.
+// Attachments live alongside their note. Publish the row only once the file is written.
 api.post('/vaults/:vault/nodes/:node/files', async c => {
-    const found = noteIn(c);
+    const vaultId = vaultOf(c);
     const form = await c.req.formData();
     const upload = form.get('file');
     if (!(upload instanceof File)) throw new HttpError(400, 'Choose a file.');
@@ -335,15 +310,18 @@ api.post('/vaults/:vault/nodes/:node/files', async c => {
     const ext = extname(upload.name).slice(1).toLowerCase();
     if (!types[ext]) throw new HttpError(400, 'This file type is not supported.');
     const stem = notes.cleanName(upload.name.slice(0, upload.name.length - ext.length - 1) || 'file');
+    const bytes = new Uint8Array(await upload.arrayBuffer());
+    const found = notes.liveNode(id(c, 'node'), vaultId);
+    if (found.kind === 'file') throw new HttpError(400, 'Files cannot contain attachments.');
     const parentId = found.kind === 'note' ? found.parent_id : found.id;
-    const created = tx(() => {
+    const node = tx(() => {
         const name = notes.freeName(found.vault_id, parentId, 'file', stem);
-        return Number(run('insert into nodes (vault_id, parent_id, name, kind, ext) values (?, ?, ?, ?, ?)', found.vault_id, parentId, name, 'file', ext).lastInsertRowid);
+        const id = Number(run('insert into nodes (vault_id, parent_id, name, kind, ext) values (?, ?, ?, ?, ?)', found.vault_id, parentId, name, 'file', ext).lastInsertRowid);
+        writeFileSync(blob(id), bytes);
+        return { id, name, src: notes.encodePath(`${name}.${ext}`) };
     });
-    writeFileSync(blob(created), new Uint8Array(await upload.arrayBuffer()));
-    const node = notes.node(created)!;
     treeChanged(found.vault_id);
-    return c.json({ id: created, name: node.name, src: encodeURI(`${node.name}.${ext}`) }, 201);
+    return c.json(node, 201);
 });
 
 // --- Import / export -------------------------------------------------------
