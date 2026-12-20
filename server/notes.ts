@@ -389,8 +389,8 @@ export function search(user: User, query: string, vaultId?: number) {
 }
 
 export const visibleVaults = (user: User) =>
-    all<{ id: number; name: string; owner_id: number; public: number; shared: number; notes: number }>(
-        `select v.id, v.name, v.owner_id, v.public,
+    all<{ id: number; name: string; owner_id: number; public: number; link_shared: number; shared: number; notes: number }>(
+        `select v.id, v.name, v.owner_id, v.public, v.share_token is not null as link_shared,
             (select count(*) from members m where m.vault_id = v.id) shared,
             (select count(*) from nodes n where n.vault_id = v.id and n.kind = 'note' and n.deleted_at is null) notes
          from vaults v where v.owner_id = ? or v.public = 1 or exists (select 1 from members m where m.vault_id = v.id and m.user_id = ?)
@@ -403,7 +403,7 @@ export const recent = (user: User) =>
         `select n.id, n.vault_id, v.name vault, n.name, n.updated_at from nodes n join vaults v on v.id = n.vault_id
          where n.kind = 'note' and n.deleted_at is null
            and (v.owner_id = ? or v.public = 1 or exists (select 1 from members m where m.vault_id = v.id and m.user_id = ?))
-         order by n.updated_at desc limit 6`,
+         order by n.updated_at desc, n.id desc limit 6`,
         user.id, user.id,
     );
 

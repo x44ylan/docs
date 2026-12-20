@@ -1,16 +1,16 @@
-// Home: vaults first, then pinned and recent notes.
-import { IconDots, IconDownload, IconFileText, IconFolder, IconPencil, IconPin, IconPlus, IconSearch, IconTrash, IconUpload, IconUsers, IconWorld } from '@tabler/icons-react';
+// Home: vaults first, followed by pinned and recently updated notes.
+import { IconDots, IconDownload, IconFileText, IconFolder, IconLink, IconLock, IconPencil, IconPin, IconPlus, IconSearch, IconTrash, IconUpload, IconUsers, IconWorld } from '@tabler/icons-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { api, cache, cached, type Home as HomeData } from '../api.ts';
-import { BarSearch, Header, UserMenu } from '../components/header.tsx';
+import { Header, UserMenu } from '../components/header.tsx';
+import { Palette } from '../components/palette.tsx';
 import { title } from '../theme.ts';
 import { Button, Dialog, IconButton, Input, Menu, MenuContent, MenuItem, MenuTrigger, useContextMenu } from '../ui.tsx';
 
 export function Home() {
     const navigate = useNavigate();
     const [data, setData] = useState<HomeData | undefined>(() => cached('home'));
-    const [filter, setFilter] = useState('');
     const [searching, setSearching] = useState(false);
     const [dialog, setDialog] = useState<{ kind: 'new' | 'rename'; id?: number; name: string } | null>(null);
     const upload = useRef<HTMLInputElement>(null);
@@ -19,7 +19,19 @@ export function Home() {
     const load = () => api<HomeData>('/home').then(next => { setData(next); cache('home', next); });
     useEffect(() => { title(); void load(); }, []);
 
-    const vaults = (data?.vaults ?? []).filter(v => v.name.toLowerCase().includes(filter.trim().toLowerCase()));
+    useEffect(() => {
+        const key = (event: KeyboardEvent) => {
+            if (dialog || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return;
+            event.preventDefault();
+            setSearching(true);
+        };
+        addEventListener('keydown', key);
+        return () => removeEventListener('keydown', key);
+    }, [dialog]);
+
+    const create = () => setDialog({ kind: 'new', name: '' });
+    const pins = new Set(data?.pins.map(note => note.id));
+    const recent = data?.recent.filter(note => !pins.has(note.id)) ?? [];
 
     async function importZip(file: File) {
         const form = new FormData();
@@ -50,48 +62,63 @@ export function Home() {
                         <MenuTrigger asChild><IconButton label="More"><IconDots /></IconButton></MenuTrigger>
                         <MenuContent className="w-52">
                             <MenuItem onSelect={() => setSearching(true)}><IconSearch />Search</MenuItem>
-                            <MenuItem onSelect={() => setDialog({ kind: 'new', name: '' })}><IconPlus />New vault</MenuItem>
+                            <MenuItem onSelect={create}><IconPlus />New vault</MenuItem>
                             <MenuItem onSelect={() => upload.current?.click()}><IconUpload />Import</MenuItem>
                         </MenuContent>
                     </Menu>
                 }
                 account={<UserMenu user={data?.user} onRenamed={name => data && setData({ ...data, user: { ...data.user, name } })} />}
-                replace={searching ? <BarSearch label="Find a vault" value={filter} onChange={setFilter} onClose={() => { setFilter(''); setSearching(false); }} /> : undefined}
             />
+            <Palette open={searching} onOpenChange={setSearching} />
             <input ref={upload} type="file" accept=".zip" hidden onChange={event => event.target.files?.[0] && void importZip(event.target.files[0])} />
             <main className="min-h-0 flex-1 overflow-y-auto">
-                <div className="mx-auto max-w-3xl space-y-8 px-4 py-6 sm:px-6 sm:py-8">
+                <div className="mx-auto max-w-4xl space-y-8 px-4 py-6 sm:px-8 sm:py-10">
                     <section aria-label="Vaults">
-                        {data && !data.vaults.length ? (
-                            <div className="flex flex-col items-center rounded-lg border border-dashed px-5 py-14 text-center">
-                                <IconFolder className="mb-4 size-7 text-muted-foreground" />
-                                <p className="text-sm text-muted-foreground">Create a vault to start writing.</p>
-                                <Button className="mt-4" onClick={() => setDialog({ kind: 'new', name: '' })}><IconPlus />New vault</Button>
+                        <div className="mb-4 flex items-center gap-2">
+                            <h1 className="mr-auto text-xl font-semibold tracking-tight sm:text-2xl">Vaults</h1>
+                            <Button variant="outline" className="gap-2 bg-popover px-2.5 text-muted-foreground sm:w-64" aria-label="Search notes and vaults" onClick={() => setSearching(true)}>
+                                <IconSearch />
+                                <span className="mr-auto hidden font-normal sm:inline">Search notes and vaults</span>
+                                <kbd className="hidden rounded border bg-background px-1 font-sans text-xs sm:inline">{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</kbd>
+                            </Button>
+                            <Button variant="outline" className="max-sm:hidden" onClick={() => upload.current?.click()}><IconUpload />Import</Button>
+                            <Button onClick={create}><IconPlus />New vault</Button>
+                        </div>
+                        {!data ? <p role="status" className="text-sm text-muted-foreground">Loading vaults…</p> : !data.vaults.length ? (
+                            <div className="flex flex-col items-center border-y py-12 text-sm text-muted-foreground">
+                                <IconFolder className="mb-3 size-7" />
+                                <p>Create a vault to start writing.</p>
+                                <Button variant="ghost" className="mt-2" onClick={() => upload.current?.click()}><IconUpload />Import a ZIP</Button>
                             </div>
                         ) : (
-                            <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/70 bg-popover">
-                                {vaults.map(vault => (
-                                    <li key={vault.id} onContextMenu={event => context.open(event, vault)} className="group flex items-center pr-2 transition-colors hover:bg-accent/40">
-                                        <Link to={`/vaults/${vault.id}`} className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
-                                            <IconFolder className="size-4 shrink-0 text-muted-foreground" />
-                                            <span className="truncate text-sm font-medium">{vault.name}</span>
-                                            <span className="ml-auto flex shrink-0 items-center gap-1 text-xs text-muted-foreground" title={`${vault.notes} notes`}>
-                                                {vault.public ? <IconWorld className="size-3.5" aria-label="Everyone" /> : vault.shared || vault.owner_id !== data?.user.id ? <IconUsers className="size-3.5" aria-label="Shared" /> : null}
-                                                <span>{vault.notes}<span className="hidden sm:inline"> {vault.notes === 1 ? 'note' : 'notes'}</span></span>
-                                            </span>
-                                        </Link>
-                                        <Menu>
-                                            <MenuTrigger asChild><IconButton label={`Actions for ${vault.name}`}><IconDots /></IconButton></MenuTrigger>
-                                            <MenuContent>{vaultItems(vault)}</MenuContent>
-                                        </Menu>
-                                    </li>
-                                ))}
-                                {data && !vaults.length && <li className="px-3 py-6 text-center text-sm text-muted-foreground">No matching vaults</li>}
+                            <ul className={listStyle}>
+                                {data.vaults.map(vault => {
+                                    const shared = vault.shared || vault.owner_id !== data.user.id;
+                                    const [access, AccessIcon] = vault.public ? ['Everyone', IconWorld] as const
+                                        : vault.link_shared ? ['Link shared', IconLink] as const
+                                        : shared ? ['Shared', IconUsers] as const : ['Private', IconLock] as const;
+                                    return (
+                                        <li key={vault.id} onContextMenu={event => context.open(event, vault)} className="flex items-center gap-1 hover:bg-accent/50 sm:gap-3">
+                                            <Link to={`/vaults/${vault.id}`} className={rowStyle}>
+                                                <IconFolder className="size-[18px] shrink-0 text-muted-foreground" />
+                                                <span className="min-w-0 flex-1 truncate font-medium">{vault.name}</span>
+                                                <span title={access} className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground sm:w-40">
+                                                    <AccessIcon aria-hidden className="size-3.5" /><span className="max-sm:sr-only">{access}</span>
+                                                </span>
+                                                <span className="w-16 shrink-0 text-right text-xs text-muted-foreground tabular-nums sm:w-24">{vault.notes} {vault.notes === 1 ? 'note' : 'notes'}</span>
+                                            </Link>
+                                            <Menu>
+                                                <MenuTrigger asChild><IconButton label={`Actions for ${vault.name}`}><IconDots /></IconButton></MenuTrigger>
+                                                <MenuContent>{vaultItems(vault)}</MenuContent>
+                                            </Menu>
+                                        </li>
+                                    );
+                                })}
                             </ul>
                         )}
                     </section>
-                    {!!data?.pins.length && <NoteList label="Pinned" icon={<IconPin />} notes={data.pins} />}
-                    {!!data?.recent.length && <NoteList label="Recent" icon={<IconFileText />} notes={data.recent} />}
+                    {!!data?.pins.length && <NoteList label="Pinned" notes={data.pins} />}
+                    {!!recent.length && <NoteList label="Recently updated" notes={recent} />}
                 </div>
             </main>
             <Dialog open={!!dialog} onOpenChange={open => !open && setDialog(null)} title={dialog?.kind === 'new' ? 'New vault' : 'Rename'}>
@@ -118,19 +145,40 @@ export function Home() {
     );
 }
 
-function NoteList({ label, icon, notes }: { label: string; icon: React.ReactNode; notes: { id: number; vault_id: number; vault: string; name: string }[] }) {
-    // Phones show only vaults, as on the previous home page.
+const listStyle = 'divide-y divide-border/60 border-y border-border/80';
+const rowStyle = 'flex min-h-12 min-w-0 flex-1 items-center gap-2 pl-1 text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:gap-3 sm:pl-2';
+type HomeNote = HomeData['pins'][number] & { updated_at?: string };
+
+function NoteList({ label, notes }: { label: string; notes: HomeNote[] }) {
     return (
-        <section aria-label={label} className="max-sm:hidden">
-            <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-foreground [&_svg]:size-3.5">{icon}{label}</h2>
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        <section aria-label={label}>
+            <h2 className="mb-3 text-base font-semibold tracking-tight">{label}</h2>
+            <ul className={listStyle}>
                 {notes.map(note => (
-                    <Link key={note.id} to={`/vaults/${note.vault_id}?file=${note.id}`} className="flex min-w-0 flex-col gap-1 rounded-lg border border-border/60 bg-popover px-4 py-3 outline-none transition-colors hover:border-border hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring">
-                        <span className="truncate text-sm font-medium">{note.name}</span>
-                        <span className="truncate text-xs text-muted-foreground">{note.vault}</span>
-                    </Link>
+                    <li key={note.id}>
+                        <Link to={`/vaults/${note.vault_id}?file=${note.id}`} className={`${rowStyle} py-2 pr-1 hover:bg-accent/50 sm:pr-12`}>
+                            {note.updated_at ? <IconFileText className="size-[18px] shrink-0 text-muted-foreground" /> : <IconPin className="size-[18px] shrink-0 text-muted-foreground" />}
+                            <span className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-center sm:gap-3">
+                                <span className="min-w-0 flex-1 truncate font-medium">{note.name}</span>
+                                <span className="truncate text-xs text-muted-foreground sm:w-40">{note.vault}</span>
+                            </span>
+                            <span className="shrink-0 text-right text-xs text-muted-foreground tabular-nums sm:w-24">
+                                {note.updated_at && <Updated value={note.updated_at} />}
+                            </span>
+                        </Link>
+                    </li>
                 ))}
-            </div>
+            </ul>
         </section>
     );
+}
+
+function Updated({ value }: { value: string }) {
+    const date = new Date(value.includes('T') ? value : value.replace(' ', 'T') + 'Z');
+    if (Number.isNaN(date.getTime())) return null;
+    const now = new Date();
+    const label = date.toDateString() === now.toDateString()
+        ? date.toLocaleTimeString(undefined, { timeStyle: 'short' })
+        : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+    return <time dateTime={date.toISOString()} title={date.toLocaleString()}>{label}</time>;
 }

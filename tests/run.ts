@@ -1031,12 +1031,58 @@ try {
         await page.context().close();
     });
 
+    // Home: collapsed mobile widths, long names, duplicate pins, missing dates,
+    // wrong note targets, and search/create controls hidden behind menus.
+    await check('browser: home lists vaults and notes on desktop and phone', async () => {
+        const box = (await call('POST', '/vaults', { name: 'Design library' })).data;
+        await call('PATCH', `/vaults/${box.id}/share`, { link: true });
+        const pin = await mcp('create', { vaultId: box.id, name: 'Project brief', content: 'Brief' });
+        await call('PUT', `/vaults/${box.id}/nodes/${pin.id}/pin`);
+        const item = await mcp('create', { vaultId: box.id, name: 'Research notes and findings from the design review', content: 'Review' });
+        const reference = await mcp('create', { vaultId: box.id, name: 'Meeting minutes', content: 'Minutes' });
+        try {
+            for (const [width, theme] of [[1440, 'light'], [390, 'dark'], [320, 'light']] as const) {
+                const { page, errors } = await open({ width, height: 850 }, alex, theme);
+                await page.goto(base);
+                const pinned = page.getByRole('region', { name: 'Pinned' });
+                const recent = page.getByRole('region', { name: 'Recently updated' });
+                const target = (id: number) => `a[href="/vaults/${box.id}?file=${id}"]`;
+                await recent.locator(target(item.id)).waitFor({ timeout: 3000 });
+                assert.match(await page.locator(`a[href="/vaults/${box.id}"]`).textContent() ?? '', /Link shared/);
+                assert.ok(await pinned.locator(target(pin.id)).isVisible());
+                assert.equal(await recent.locator(target(pin.id)).count(), 0);
+                assert.equal(await recent.locator(target(item.id)).locator('time[datetime]').count(), 1);
+                const rows = await recent.getByRole('listitem').evaluateAll(els => els.map(el => el.getBoundingClientRect().top));
+                assert.ok(rows.length >= 2 && rows.every((top, i) => i === 0 || top > rows[i - 1]));
+                assert.ok(await page.evaluate(() => document.querySelector('main')!.scrollWidth <= innerWidth));
+                await page.screenshot({ path: `${artifacts}/home-list-${width}-${theme}.png` });
+                await page.getByRole('button', { name: 'New vault', exact: true }).click();
+                await page.getByRole('dialog', { name: 'New vault' }).waitFor();
+                await page.keyboard.press('Escape');
+                if (width > 1000) await page.keyboard.press('ControlOrMeta+k');
+                else await page.getByRole('button', { name: 'Search notes and vaults' }).click();
+                const search = page.getByRole('dialog', { name: 'Search' });
+                await search.getByRole('combobox').fill('Meeting minutes');
+                await search.getByRole('option', { name: /Meeting minutes/ }).first().waitFor();
+                await page.keyboard.press('Escape');
+                await recent.locator(target(reference.id)).click();
+                await page.waitForURL(`**/vaults/${box.id}?file=${reference.id}`);
+                await editorReady(page);
+                assert.deepEqual(errors, []);
+                await page.context().close();
+            }
+        } finally {
+            await call('DELETE', `/vaults/${box.id}`);
+        }
+    });
+
     await check('browser: layout fits 320, 390 and 1440 wide in both themes', async () => {
         for (const width of [320, 390, 1024, 1440]) {
             for (const theme of ['light', 'dark'] as const) {
                 const { page, errors } = await open({ width, height: 844 }, alex, theme);
                 await page.goto(base);
-                await page.getByRole('region', { name: 'Vaults' }).waitFor();
+                await page.getByRole('region', { name: 'Vaults' }).getByRole('link').first().waitFor();
+                assert.ok(await page.evaluate(() => document.querySelector('main')!.scrollWidth <= innerWidth));
                 await page.screenshot({ path: `${artifacts}/home-${width}-${theme}.png` });
                 // Home and note share one bar: same height, mark, search and account spots.
                 const spots = () => Promise.all(['#app-header', '#app-header a[aria-label="Docs home"]', '#app-header button[aria-label="More"]', '#app-header button[aria-label="User menu"]'].map(s => page.locator(s).boundingBox()));

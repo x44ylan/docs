@@ -56,7 +56,7 @@ export type Vault = { id: number; name: string; owner_id: number; public: number
 export type Note = TreeNode & { path: string; markdown: string; backlinks: { id: number; name: string }[]; pinned: boolean };
 export type Home = {
     user: User;
-    vaults: { id: number; name: string; owner_id: number; public: number; shared: number; notes: number }[];
+    vaults: { id: number; name: string; owner_id: number; public: number; link_shared: number; shared: number; notes: number }[];
     pins: { id: number; vault_id: number; vault: string; name: string }[];
     recent: { id: number; vault_id: number; vault: string; name: string; updated_at: string }[];
 };
