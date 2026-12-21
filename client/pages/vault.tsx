@@ -1,13 +1,12 @@
 // One vault, one page: switching notes swaps the editor without reloading.
-// Header: [home][tree] Vault / Parent / Note ··· toolbar ··· [actions][more] | [search][account]
-import { IconCopy, IconDots, IconEye, IconFilePlus, IconFileSearch, IconFolder, IconHistory, IconHome, IconLayoutSidebar, IconLink, IconListDetails, IconMoon, IconPencil, IconPin, IconPinnedOff, IconSearch, IconShare, IconSun, IconTrash, IconX } from '@tabler/icons-react';
+import { IconCopy, IconDots, IconEye, IconFilePlus, IconFileSearch, IconFolder, IconHistory, IconHome, IconLayoutSidebar, IconLink, IconListDetails, IconMoon, IconPencil, IconPin, IconPinnedOff, IconSearch, IconShare, IconSun, IconTrash, IconUser, IconX } from '@tabler/icons-react';
 import type { Editor } from '@tiptap/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { markdown } from '../../shared/schema.ts';
-import { api, cache, cached, type Note, type TreeNode, type User, type Vault } from '../api.ts';
-import { type Crumb, FormatIcon, Header, OfflineDot, UserMenu } from '../components/header.tsx';
+import { api, type Note, type TreeNode, type VaultResponse } from '../api.ts';
+import { FormatIcon, Header, isSearchShortcut, noteCrumbs, ProfileDialog } from '../components/header.tsx';
 import { Palette } from '../components/palette.tsx';
 import { NoteNavigation } from '../components/note-navigation.tsx';
 import { Contents, PageOutline } from '../components/contents.tsx';
@@ -16,9 +15,9 @@ import { Sidebar } from '../components/sidebar.tsx';
 import { ResizableSidebar } from '../components/resizable-sidebar.tsx';
 import { Toolbar } from '../components/toolbar.tsx';
 import { refreshAnchors } from '../editor/extensions.ts';
-import { NoteView, type Presence } from '../editor/note.tsx';
-import { watchVault } from '../editor/sync.ts';
-import { ancestors, buildTree, pathOf, resolve } from '../tree.ts';
+import { NoteView, previewOf, type Presence } from '../editor/note.tsx';
+import { colorFor, watchVault } from '../editor/sync.ts';
+import { buildTree, pathOf, resolve } from '../tree.ts';
 import { title, useTheme } from '../theme.ts';
 import { Button, cn, Dialog, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, useContextMenu } from '../ui.tsx';
 
@@ -50,19 +49,20 @@ const warm = (vaultId: number, id: number) => {
 };
 
 export function VaultPage() {
-    const vaultId = Number(useParams().vault);
-    return <Vault key={vaultId} vaultId={vaultId} />;
+    const initial = useLoaderData<VaultResponse>();
+    return <Vault key={initial.id} initial={initial} />;
 }
 
-function Vault({ vaultId }: { vaultId: number }) {
+function Vault({ initial }: { initial: VaultResponse }) {
+    const vaultId = initial.id;
     const [params, setParams] = useSearchParams();
     const navigate = useNavigate();
     const wide = useWide();
     const outlineWide = useWide('(min-width: 1280px)');
     const { dark, toggle: toggleTheme } = useTheme();
-    const [vault, setVault] = useState<Vault | undefined>(() => cached(`vault:${vaultId}`));
-    const [user, setUser] = useState<User | undefined>(() => cached('user'));
-    const [loaded, setNote] = useState<Note>();
+    const [vault, setVault] = useState(initial);
+    const [user, setUser] = useState(initial.user);
+    const [loaded, setNote] = useState(initial.open);
     const [editor, setEditor] = useState<Editor | null>(null);
     const [people, setPeople] = useState<Presence>([]);
     const [online, setOnline] = useState(true);
@@ -79,49 +79,40 @@ function Vault({ vaultId }: { vaultId: number }) {
     const [sidebar, setSidebar] = useState(() => params.has('sidebar') ? params.get('sidebar') === 'open' : matchMedia('(min-width: 1024px)').matches);
     const [tools, setTools] = useState(false);
     const [finding, setFinding] = useState(false);
-    const [panel, setPanel] = useState<'share' | 'history' | 'trash' | 'palette' | 'vaults' | 'contents' | null>(null);
+    const [panel, setPanel] = useState<'profile' | 'share' | 'history' | 'trash' | 'palette' | 'vaults' | 'contents' | null>(null);
     const [naming, setNaming] = useState<{ title: string; value: string; submit: (name: string) => Promise<void> } | null>(null);
     const [revision, refreshHeadings] = useState(0);
     const main = useRef<HTMLElement>(null);
 
-    const fileId = Number(params.get('file')) || null;
+    const requested = Number(params.get('file')) || null;
+    const fileId = requested ?? vault.main;
     // Never leave another note editable while waiting for an uncached one.
     const note = loaded?.id === fileId ? loaded : undefined;
-    const pinned = note && vault?.pins.includes(note.id);
+    const pinned = note && vault.pins.includes(note.id);
     const latest = useRef(0);
-    // The session cache can be older than a rename, move or deletion.
-    const fresh = useRef<number | null | undefined>(undefined);
-    const tree = useMemo(() => buildTree(vault?.nodes ?? []), [vault]);
+    const tree = useMemo(() => buildTree(vault.nodes), [vault]);
 
-    const loadVault = useCallback(async (withMain = false) => {
+    const loadVault = useCallback(async () => {
         const request = ++latest.current;
-        const next = await api<Vault & { open?: Note; user: User }>(`/vaults/${vaultId}${withMain ? '?open' : ''}`);
+        const next = await api<VaultResponse>(`/vaults/${vaultId}`);
         if (request !== latest.current) return;
-        if (next.open) remember(next.open);
-        fresh.current = next.open?.id ?? null;
-        setUser(current => (current?.id === next.user.id && current.name === next.user.name ? current : next.user));
-        cache('user', next.user);
+        setUser(next.user);
         setVault(next);
-        cache(`vault:${vaultId}`, next);
     }, [vaultId]);
 
-    useEffect(() => {
-        let active = true;
-        void loadVault(!fileId).catch(() => { if (active) navigate('/', { replace: true }); });
-        const stop = watchVault(vaultId, () => void loadVault().catch(() => undefined));
-        return () => { active = false; stop(); };
-    }, [vaultId, loadVault]);
+    useEffect(() => watchVault(vaultId, () => void loadVault().catch(() => undefined)), [vaultId, loadVault]);
 
     // Open the selected note. Recently opened notes paint from memory at once;
     // the API response then refreshes metadata (the live editor syncs content).
     useEffect(() => {
         if (!fileId) return setNote(undefined);
+        // The route already returned the opening note, including on a direct link.
+        if (note) { remember(note); return; }
         let alive = true;
         const cachedNote = recent.get(fileId);
         const hit = cachedNote?.vault_id === vaultId ? cachedNote : undefined;
-        if (hit) { setNote(hit); main.current?.scrollTo(0, 0); }
-        // Fresh from the vault response (`?open`): no second request.
-        if (hit && fresh.current === fileId) { fresh.current = null; return; }
+        setNote(hit);
+        if (hit) main.current?.scrollTo(0, 0);
         void api<Note>(`/vaults/${vaultId}/nodes/${fileId}`, { quiet: true })
             .then(next => {
                 if (!alive) return;
@@ -146,18 +137,17 @@ function Vault({ vaultId }: { vaultId: number }) {
         return () => clearTimeout(timer);
     }, [note?.id, tree]);
     useEffect(() => {
-        if (!vault || fresh.current === undefined) return;
         const current = note && tree.nodes.get(note.id);
         if (note && current && current.name !== note.name) setNote({ ...note, name: current.name, path: pathOf(tree, note.id) });
         // Opening a vault and losing the selected note both use the latest sidebar order.
-        if ((!fileId && vault.main) || (note && !current)) {
+        if ((!requested && vault.main) || (note && !current)) {
             const next = new URLSearchParams(params);
             if (vault.main) next.set('file', String(vault.main));
             else next.delete('file');
             setParams(next, { replace: true });
         }
     }, [tree]);
-    useEffect(() => { title(note?.name ?? vault?.name); }, [note?.name, vault?.name]);
+    useEffect(() => { title(note?.name ?? vault.name); }, [note?.name, vault.name]);
     // Re-check vault links when the tree changes (a note was moved or deleted).
     useEffect(() => { if (editor && !editor.isDestroyed) refreshAnchors(editor); }, [tree, editor]);
     useEffect(() => {
@@ -241,28 +231,22 @@ function Vault({ vaultId }: { vaultId: number }) {
         toast.success('Copied as Markdown');
     };
 
-    // Shortcuts: Cmd/Ctrl+K search, Cmd/Ctrl+F find in note.
+    // Use the same search shortcuts as home, even when the sidebar is closed.
     useEffect(() => { if (finding && !wide) setSidebar(false); }, [finding, wide]);
     useEffect(() => {
         const key = (event: KeyboardEvent) => {
             if (!(event.metaKey || event.ctrlKey)) return;
-            if (event.key.toLowerCase() === 'k') { event.preventDefault(); setPanel('palette'); }
+            if (isSearchShortcut(event)) { event.preventDefault(); setPanel('palette'); }
             if (event.key.toLowerCase() === 'f' && note) { event.preventDefault(); setFinding(true); }
         };
         addEventListener('keydown', key);
         return () => removeEventListener('keydown', key);
     }, [note]);
 
-    const headings = useMemo(() => headingsOf(editor), [editor, revision]);
-    // Vault / Parent / Note: the vault opens its main note, notes open, folders don't.
-    const crumbs: Crumb[] = !vault ? [] : !note || (note.parent_id === null && note.name === vault.name && note.id === vault.main)
-        ? [{ label: note?.name ?? vault.name }]
-        : [
-            { label: vault.name, onClick: vault.main && note.id !== vault.main ? () => open(vault.main!) : undefined },
-            ...ancestors(tree, note.id).slice(0, -1).filter(n => n.id !== vault.main || n.name !== vault.name).map(n => ({ label: n.name, onClick: n.kind === 'note' ? () => open(n.id) : undefined })),
-            { label: note.name },
-        ];
-    const compactTools = !wide && tools && editing;
+    const preview = useMemo(() => note ? previewOf(note.markdown) : { html: '', headings: [] }, [note?.id]);
+    const headings = useMemo(() => editor ? headingsOf(editor) : preview.headings, [editor, revision, preview]);
+    const crumbs = noteCrumbs(tree, vault.name, note, open, vault.main && note?.id !== vault.main ? () => open(vault.main!) : undefined);
+    const showTools = tools && editing && !!note;
 
     // Page actions, most used first. Everything else lives in the More menu.
     const context = useContextMenu<number | null>();
@@ -294,34 +278,40 @@ function Vault({ vaultId }: { vaultId: number }) {
             <MenuItem destructive onSelect={() => void remove(note)}><IconTrash />Delete</MenuItem>
         </>}
     </>;
+    const status = note && !!people.length && (
+        <div className="mr-1 hidden -space-x-1.5 sm:flex" aria-label={`Also here: ${people.map(p => p.name).join(', ')}`}>
+            {people.slice(0, 3).map(p => (
+                <span key={p.id} title={p.name} style={{ background: p.color }} className="flex size-6 items-center justify-center rounded-full text-[11px] font-semibold text-white ring-2 ring-background">{p.name[0]?.toUpperCase()}</span>
+            ))}
+        </div>
+    );
     const actions = (
         <>
             {note && <>
-                {!!people.length && (
-                    <div className="mr-1 hidden -space-x-1.5 sm:flex" aria-label={`Also here: ${people.map(p => p.name).join(', ')}`}>
-                        {people.slice(0, 3).map(p => (
-                            <span key={p.id} title={p.name} style={{ background: p.color }} className="flex size-6 items-center justify-center rounded-full text-[11px] font-semibold text-white ring-2 ring-background">{p.name[0]?.toUpperCase()}</span>
-                        ))}
-                    </div>
-                )}
-                {(!online || !network) && <OfflineDot />}
-                {!wide && editing && <IconButton label="Formatting" onClick={() => setTools(true)}><FormatIcon /></IconButton>}
+                {editing && <IconButton label={showTools ? 'Close formatting' : 'Formatting'} aria-expanded={showTools} onMouseDown={e => e.preventDefault()} onClick={() => setTools(!tools)}>{showTools ? <IconX /> : <FormatIcon />}</IconButton>}
                 <IconButton label={editing ? 'Read' : 'Edit'} onClick={() => setMode(!editing)}>{editing ? <IconEye /> : <IconPencil />}</IconButton>
             </>}
             <Menu>
                 <MenuTrigger asChild><IconButton label="More"><IconDots /></IconButton></MenuTrigger>
-                <MenuContent className="w-56">{pageItems}</MenuContent>
+                <MenuContent className="w-56">
+                    {pageItems}
+                    <MenuSeparator />
+                    <MenuItem onSelect={event => { event.preventDefault(); toggleTheme(); }}>
+                        {dark ? <IconSun /> : <IconMoon />}{dark ? 'Light mode' : 'Dark mode'}
+                    </MenuItem>
+                    <MenuItem onSelect={() => setPanel('profile')}><IconUser />Profile</MenuItem>
+                </MenuContent>
             </Menu>
         </>
     );
     // Find and the phone formatting strip take over the whole bar, with a
-    // close button in the same place as the account button.
+    // close button in the same place as More.
     const replace = finding && note && editor
         ? <FindBar key={note.id} editor={editor} onClose={() => { setFinding(false); if (editor.isEditable) editor.view.focus(); }} />
-        : compactTools
+        : !wide && showTools
             ? (
                 <div className="flex min-w-0 flex-1 items-center gap-1">
-                    <div className="min-w-0 flex-1"><Toolbar editor={editor} bare /></div>
+                    <div className="min-w-0 flex-1"><Toolbar editor={editor} /></div>
                     <IconButton label="Close formatting" onClick={() => setTools(false)}><IconX /></IconButton>
                 </div>
             )
@@ -334,9 +324,10 @@ function Vault({ vaultId }: { vaultId: number }) {
                 lead={<IconButton label="Toggle notes" aria-expanded={sidebar} className="max-sm:hidden" onClick={() => setSidebar(s => !s)}><IconLayoutSidebar /></IconButton>}
                 crumbs={crumbs}
                 onTitle={wide ? undefined : () => setSidebar(s => !s)}
-                center={wide && note && editing ? <Toolbar editor={editor} /> : undefined}
+                center={wide && showTools ? <Toolbar editor={editor} /> : undefined}
                 actions={actions}
-                account={<UserMenu user={user} onRenamed={name => user && setUser({ ...user, name })} />}
+                status={status}
+                offline={!!note && (!online || !network)}
                 replace={replace}
             />
             <div className="relative flex min-h-0 flex-1">
@@ -345,31 +336,30 @@ function Vault({ vaultId }: { vaultId: number }) {
                     aria-hidden={!sidebar}
                     inert={!sidebar}
                     className={cn(
-                        'z-30 border-r bg-popover transition-transform duration-200',
+                        'z-30 border-r bg-background',
                         wide ? (sidebar ? 'relative' : 'hidden') : cn('absolute inset-y-0 left-0 w-[80%]! max-w-[300px]', sidebar ? 'translate-x-0' : '-translate-x-full'),
                     )}
                 >
-                    {vault && (
-                        <Sidebar
-                            name={vault.name}
-                            tree={tree}
-                            pins={vault.pins}
-                            selected={note?.id ?? null}
-                            main={vault.main}
-                            actions={{ open, warm: node => node.kind === 'note' && warm(vaultId, node.id), create, rename, remove: node => void remove(node), move: (node, parent) => void move(node, parent), pin: (node, on) => void pin(node, on), trash: () => setPanel('trash') }}
-                        />
-                    )}
+                    <Sidebar
+                        onSearch={() => setPanel('palette')}
+                        tree={tree}
+                        pins={vault.pins}
+                        selected={note?.id ?? null}
+                        main={vault.main}
+                        actions={{ open, warm: node => node.kind === 'note' && warm(vaultId, node.id), create, rename, remove: node => void remove(node), move: (node, parent) => void move(node, parent), pin: (node, on) => void pin(node, on), trash: () => setPanel('trash') }}
+                    />
                 </ResizableSidebar>
                 {context.render(id => id === fileId ? pageItems : null)}
                 <main ref={main} className="page-scroll min-w-0 flex-1 overflow-y-auto" onContextMenu={event => context.open(event, fileId)}>
                     <div className="flex min-h-full w-full">
                         <div className="@container min-w-0 flex-1">
-                            <div className="mx-auto w-full max-w-[46rem] px-4 pt-6 sm:px-8 sm:pt-10">
-                                {note && user && <NoteNavigation tree={tree} id={note.id} />}
-                                {note && user ? (
+                            <div className="document-column">
+                                {note && <NoteNavigation tree={tree} id={note.id} />}
+                                {note ? (
                                     <NoteView
                                         key={note.id}
                                         note={note}
+                                        html={preview.html}
                                         user={user}
                                         editable={editing}
                                         links={noteLinks}
@@ -382,7 +372,7 @@ function Vault({ vaultId }: { vaultId: number }) {
                                     />
                                 ) : fileId ? (
                                     <p role="status" className="text-sm text-muted-foreground">Loading note…</p>
-                                ) : vault && (
+                                ) : (
                                     <div className="flex h-[60dvh] flex-col items-center justify-center gap-4">
                                         <p className="text-sm text-muted-foreground">Select a note</p>
                                         <Button variant="outline" onClick={() => create(null, 'note')}><IconFilePlus />New note</Button>
@@ -408,13 +398,24 @@ function Vault({ vaultId }: { vaultId: number }) {
                     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                 }} />
             </Dialog>
+            {panel === 'profile' && <ProfileDialog user={user} onClose={() => setPanel(null)} onRenamed={name => {
+                setUser({ ...user, name });
+                editor?.commands.updateUser({ id: user.id, name, color: colorFor(user.id) });
+            }} />}
             <ShareDialog vaultId={vaultId} open={panel === 'share'} onOpenChange={value => setPanel(value ? 'share' : null)} />
             <TrashDialog vaultId={vaultId} open={panel === 'trash'} onOpenChange={value => setPanel(value ? 'trash' : null)} onRestored={() => void loadVault()} />
             {note && <HistoryDialog vaultId={vaultId} noteId={note.id} current={() => (editor ? markdown.serialize(editor.getJSON()) : note.markdown)} open={panel === 'history'} onOpenChange={value => setPanel(value ? 'history' : null)} />}
             <Palette
                 open={panel === 'palette' || panel === 'vaults'}
                 vaultsOnly={panel === 'vaults'}
+                notesOnly={!wide && panel === 'palette'}
                 onOpenChange={value => setPanel(value ? 'palette' : null)}
+                onNavigate={(target, file) => {
+                    if (target !== vaultId) return navigate(`/vaults/${target}${file ? `?file=${file}` : ''}`);
+                    const id = file ?? vault.main;
+                    if (id) open(id);
+                    else if (!wide) setSidebar(false);
+                }}
                 vaultId={vaultId}
                 actions={[
                     { label: 'New note', icon: <IconFilePlus />, run: () => create(null, 'note') },

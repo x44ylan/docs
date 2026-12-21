@@ -70,7 +70,7 @@ export function MenuContent({ className, align = 'end', ...props }: ComponentPro
                 align={align}
                 sideOffset={6}
                 collisionPadding={8}
-                className={cn('z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-44 overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=open]:fade-in-0', className)}
+                className={cn('docs-ui z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-44 overflow-y-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-sm', className)}
                 {...props}
             />
         </M.Portal>
@@ -80,7 +80,7 @@ export function MenuItem({ className, destructive, ...props }: ComponentProps<ty
     return (
         <M.Item
             className={cn(
-                'flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2 text-sm outline-none select-none data-[highlighted]:bg-accent data-[disabled]:opacity-50 sm:min-h-8 [&_svg]:size-4 [&_svg]:text-muted-foreground',
+                'flex min-h-11 cursor-pointer items-center gap-2 rounded-sm px-2 outline-none select-none data-[highlighted]:bg-muted data-[disabled]:opacity-50 sm:min-h-9 [&_svg]:size-4 [&_svg]:text-muted-foreground',
                 destructive && 'text-destructive [&_svg]:text-destructive',
                 className,
             )}
@@ -99,29 +99,34 @@ export function PopoverContent({ className, align = 'end', ...props }: Component
                 align={align}
                 sideOffset={6}
                 collisionPadding={8}
-                className={cn('z-50 rounded-lg border bg-popover p-1 text-popover-foreground shadow-md outline-none', className)}
+                className={cn('docs-ui z-50 rounded-md border bg-popover p-1 text-popover-foreground shadow-sm outline-none', className)}
                 {...props}
             />
         </P.Portal>
     );
 }
 
-export function Dialog({ open, onOpenChange, title, children, className, top }: {
+export function Dialog({ open, onOpenChange, title, children, className, top, focusDialog }: {
     open: boolean; onOpenChange: (open: boolean) => void; title: string; children: ReactNode; className?: string; top?: boolean;
+    focusDialog?: boolean;
 }) {
     return (
         <D.Root open={open} onOpenChange={onOpenChange}>
             <D.Portal>
-                <D.Overlay className="fixed inset-0 z-50 bg-black/50 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
+                <D.Overlay className="fixed inset-0 z-50 bg-black/30" />
                 <D.Content
                     aria-describedby={undefined}
+                    onOpenAutoFocus={focusDialog ? event => {
+                        event.preventDefault();
+                        if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus({ preventScroll: true });
+                    } : undefined}
                     className={cn(
-                        'fixed left-1/2 z-50 w-[calc(100vw-1rem)] max-w-md -translate-x-1/2 rounded-xl border bg-popover p-4 text-popover-foreground shadow-lg outline-none',
+                        'docs-ui fixed left-1/2 z-50 w-[calc(100vw-1rem)] max-w-md -translate-x-1/2 rounded-md border bg-popover p-4 text-popover-foreground shadow-sm outline-none',
                         top ? 'top-2 sm:top-[12vh]' : 'top-1/2 -translate-y-1/2',
                         className,
                     )}
                 >
-                    <D.Title className="mb-3 text-base font-semibold">{title}</D.Title>
+                    <D.Title className="mb-3">{title}</D.Title>
                     {children}
                 </D.Content>
             </D.Portal>

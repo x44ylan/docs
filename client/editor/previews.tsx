@@ -163,10 +163,10 @@ export function Mermaid({ source, onCode }: { source: string; onCode?: () => voi
         let alive = true;
         void import('./mermaid.ts').then(({ mermaid }) => {
             const id = crypto.randomUUID();
-            if (alive) setContent({ id, html: mermaid(source, dark, id) });
+            if (alive) setContent({ id, html: mermaid(source, document.documentElement.classList.contains('dark'), id) });
         });
         return () => { alive = false; };
-    }, [source, dark]);
+    }, [source]);
     useEffect(() => {
         if (!content) return;
         setStatus({ ready: false, error: '' });
@@ -179,6 +179,10 @@ export function Mermaid({ source, onCode }: { source: string; onCode?: () => voi
         addEventListener('message', listener);
         return () => { clearTimeout(timer); removeEventListener('message', listener); };
     }, [content]);
+    // Updating srcDoc navigates the frame. Send color changes to the existing diagram.
+    useEffect(() => {
+        if (status.ready) frame.current?.contentWindow?.postMessage({ type: 'mermaid', action: 'theme', dark }, '*');
+    }, [dark, status]);
     const send = (action: 'in' | 'out' | 'reset') => frame.current?.contentWindow?.postMessage({ type: 'mermaid', action }, '*');
     return (
         <Panel

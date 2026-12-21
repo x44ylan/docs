@@ -1,11 +1,12 @@
 // Vault tree: A-Z, folders first, chevrons only where there are children,
 // drag and drop to nest, pins at the top. Large vaults are virtualised.
-import { IconChevronRight, IconDots, IconFilePlus, IconFileText, IconFolder, IconFolderPlus, IconPencil, IconPhoto, IconPin, IconPinnedOff, IconPlus, IconTrash } from '@tabler/icons-react';
+import { IconDots, IconFilePlus, IconFolderPlus, IconPencil, IconPin, IconPinnedOff, IconPlus, IconTrash } from '@tabler/icons-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useMemo, useRef, useState } from 'react';
 import type { TreeNode } from '../api.ts';
 import { fileName, isImageFile, isInside, type Tree } from '../tree.ts';
 import { cn, IconButton, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, useContextMenu } from '../ui.tsx';
+import { TreeEntry } from './tree-entry.tsx';
 
 export type TreeActions = {
     open: (node: TreeNode) => void;
@@ -21,7 +22,7 @@ export type TreeActions = {
 // Keep image attachments in the vault tree for link resolution, but out of navigation.
 const visible = (node: TreeNode) => node.kind !== 'file' || !isImageFile(fileName(node));
 
-export function Sidebar({ name, tree, pins, selected, main, actions }: { name: string; tree: Tree; pins: number[]; selected: number | null; main: number | null; actions: TreeActions }) {
+export function Sidebar({ onSearch, tree, pins, selected, main, actions }: { onSearch: () => void; tree: Tree; pins: number[]; selected: number | null; main: number | null; actions: TreeActions }) {
     // The vault's main note starts expanded so its sub-notes are visible.
     const [open, setOpen] = useState<Set<number>>(() => new Set(main ? [main] : []));
     const [drag, setDrag] = useState<{ id: number; over: number | null | 'root' } | null>(null);
@@ -50,7 +51,7 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
         return out;
     }, [tree, expanded]);
 
-    const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => scroller.current, estimateSize: () => 32, overscan: 12 });
+    const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => scroller.current, estimateSize: () => 36, overscan: 12 });
     const toggle = (id: number) => {
         const opening = !expanded.has(id);
         setOpen(prev => { const next = new Set(prev); if (opening) { next.add(id); } else { next.delete(id); } return next; });
@@ -78,20 +79,23 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
     };
 
     return (
-        <nav aria-label="Notes" className="flex h-full min-h-0 flex-col" onContextMenu={event => context.open(event, null)}>
+        <nav aria-label="Notes" className="docs-ui flex h-full min-h-0 flex-col" onContextMenu={event => context.open(event, null)}>
             {context.render(node => node ? nodeItems(node) : vaultItems)}
-            <div className="flex h-12 shrink-0 items-center gap-1 pr-1 pl-3">
-                <h2 className="min-w-0 flex-1 truncate text-sm font-semibold" title={name}>{name}</h2>
+            <div className="flex h-16 shrink-0 items-center pr-1 pl-5 text-muted-foreground">
+                <button aria-label="Search notes" aria-keyshortcuts="Control+L Meta+L Control+K Meta+K" onClick={onSearch} className="mr-2 h-11 min-w-0 flex-1 text-left hover:text-foreground">
+                    Search
+                </button>
+                <IconButton label="New note" className="size-11 hover:bg-transparent [&_svg]:size-[18px]" onClick={() => actions.create(null, 'note')}><IconPlus /></IconButton>
                 <Menu>
-                    <MenuTrigger asChild><IconButton label="Vault menu"><IconDots /></IconButton></MenuTrigger>
+                    <MenuTrigger asChild><IconButton label="Vault menu" className="size-11 hover:bg-transparent [&_svg]:size-[18px]"><IconDots /></IconButton></MenuTrigger>
                     <MenuContent>{vaultItems}</MenuContent>
                 </Menu>
             </div>
             {!!pinned.length && (
-                <ul aria-label="Pinned" className="mb-1 border-b px-2 pb-1">
+                <ul aria-label="Pinned" className="mx-2 mb-2 max-h-[30%] shrink-0 overflow-y-auto border-b pb-2">
                     {pinned.map(node => (
                         <li key={node.id} onContextMenu={event => context.open(event, node)}>
-                            <button type="button" onPointerEnter={() => actions.warm(node)} onPointerDown={() => actions.warm(node)} onClick={() => actions.open(node)} className={cn('flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 text-left text-sm text-muted-foreground hover:bg-accent hover:text-foreground sm:min-h-8', selected === node.id && 'text-foreground')}>
+                            <button type="button" onPointerEnter={() => actions.warm(node)} onPointerDown={() => actions.warm(node)} onClick={() => actions.open(node)} data-current={selected === node.id} className="tree-row w-full gap-1.5 px-1 text-left">
                                 <IconPin className="size-3.5 shrink-0" /><span className="truncate">{node.name}</span>
                             </button>
                         </li>
@@ -124,30 +128,14 @@ export function Sidebar({ name, tree, pins, selected, main, actions }: { name: s
                                 onDrop={event => { event.preventDefault(); event.stopPropagation(); if (drag && canDrop(node.id)) actions.move(tree.nodes.get(drag.id)!, node.id); setDrag(null); }}
                                 style={{ position: 'absolute', top: 0, left: 0, right: 0, transform: `translateY(${item.start}px)`, paddingLeft: depth * 14 }}
                                 className={cn(
-                                    'group flex min-h-11 items-center rounded-md text-sm sm:min-h-8',
-                                    selected === node.id ? 'bg-selected text-selected-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground',
+                                    'tree-row group',
                                     drag?.over === node.id && 'ring-2 ring-ring ring-inset',
                                     drag?.id === node.id && 'opacity-40',
                                 )}
                                 ref={virtual.measureElement}
                                 data-index={item.index}
                             >
-                                {kids ? (
-                                    <button type="button" aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${node.name}`} onClick={() => toggle(node.id)} className="flex h-11 w-7 shrink-0 items-center justify-center sm:h-8 sm:w-6">
-                                        <IconChevronRight className={cn('size-3.5 opacity-70 transition-transform', isOpen && 'rotate-90')} />
-                                    </button>
-                                ) : <span className="w-7 shrink-0 sm:w-6" />}
-                                <button
-                                    type="button"
-                                    title={node.name}
-                                    onPointerEnter={() => actions.warm(node)}
-                                    onPointerDown={() => actions.warm(node)}
-                                    onClick={() => (node.kind === 'folder' ? toggle(node.id) : actions.open(node))}
-                                    className="flex min-h-11 min-w-0 flex-1 items-center gap-1.5 text-left outline-none focus-visible:underline sm:min-h-8"
-                                >
-                                    {node.kind === 'folder' ? <IconFolder className="size-3.5 shrink-0 opacity-70" /> : node.kind === 'file' ? <IconPhoto className="size-3.5 shrink-0 opacity-70" /> : <IconFileText className="size-3.5 shrink-0 opacity-70" />}
-                                    <span className="truncate">{node.name}</span>
-                                </button>
+                                <TreeEntry node={node} expanded={kids ? isOpen : undefined} toggle={() => toggle(node.id)} open={() => actions.open(node)} warm={() => actions.warm(node)} />
                                 <Menu>
                                     <MenuTrigger asChild>
                                         <button type="button" aria-label={`Actions for ${node.name}`} className="flex h-11 w-8 shrink-0 items-center justify-center rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 sm:h-8 sm:w-7 [@media(hover:none)]:opacity-100">

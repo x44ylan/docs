@@ -389,10 +389,11 @@ export function search(user: User, query: string, vaultId?: number) {
 }
 
 export const visibleVaults = (user: User) =>
-    all<{ id: number; name: string; owner_id: number; public: number; link_shared: number; shared: number; notes: number }>(
+    all<{ id: number; name: string; owner_id: number; public: number; link_shared: number; shared: number; notes: number; updated_at: string }>(
         `select v.id, v.name, v.owner_id, v.public, v.share_token is not null as link_shared,
             (select count(*) from members m where m.vault_id = v.id) shared,
-            (select count(*) from nodes n where n.vault_id = v.id and n.kind = 'note' and n.deleted_at is null) notes
+            (select count(*) from nodes n where n.vault_id = v.id and n.kind = 'note' and n.deleted_at is null) notes,
+            coalesce((select max(n.updated_at) from nodes n where n.vault_id = v.id and n.deleted_at is null), v.created_at) updated_at
          from vaults v where v.owner_id = ? or v.public = 1 or exists (select 1 from members m where m.vault_id = v.id and m.user_id = ?)
          order by v.name collate nocase`,
         user.id, user.id,
@@ -408,8 +409,8 @@ export const recent = (user: User) =>
     );
 
 export const pins = (user: User, vaultId?: number) =>
-    all<{ id: number; vault_id: number; vault: string; name: string }>(
-        `select n.id, n.vault_id, v.name vault, n.name from pins p join nodes n on n.id = p.node_id join vaults v on v.id = n.vault_id
+    all<{ id: number; vault_id: number; vault: string; name: string; updated_at: string }>(
+        `select n.id, n.vault_id, v.name vault, n.name, n.updated_at from pins p join nodes n on n.id = p.node_id join vaults v on v.id = n.vault_id
          where p.user_id = ? and n.deleted_at is null and (? is null or n.vault_id = ?)
            and (v.owner_id = ? or v.public = 1 or exists (select 1 from members m where m.vault_id = v.id and m.user_id = ?))
          order by n.name collate nocase`,

@@ -14,5 +14,5 @@ export function NoteNavigation({ tree, id }: { tree: Tree; id: number }) {
         { node: siblings[i + 1], label: 'Next:' },
     ].flatMap(({ node, label }) => node ? [<Link key={node.id} to={{ search: '?file=' + node.id }}
         className="min-w-0 break-words py-1 hover:text-foreground hover:underline focus-visible:underline">{label} {node.name}</Link>] : []);
-    return links.length ? <nav aria-label="Note navigation" className="mb-4 flex flex-wrap items-baseline gap-x-4 text-xs text-muted-foreground print:hidden">{links}</nav> : null;
+    return links.length ? <nav aria-label="Note navigation" className="docs-ui mb-6 flex flex-wrap items-baseline gap-x-4 text-muted-foreground print:hidden">{links}</nav> : null;
 }

@@ -1,21 +1,11 @@
 import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createBrowserRouter, RouterProvider } from 'react-router';
+import { createBrowserRouter, redirect, RouterProvider } from 'react-router';
 import { Toaster } from 'sonner';
 import './app.css';
-import { prefetch } from './api.ts';
+import { api, type Note, type VaultResponse } from './api.ts';
 import { Home } from './pages/home.tsx';
 import { useTheme } from './theme.ts';
-
-// Opening a vault directly: fetch its tree and note while the editor code loads.
-{
-    const match = /^\/vaults\/(\d+)\/?$/.exec(location.pathname);
-    const file = new URLSearchParams(location.search).get('file');
-    if (match && file && /^\d+$/.test(file)) {
-        prefetch(`/vaults/${match[1]}`);
-        prefetch(`/vaults/${match[1]}/nodes/${file}`);
-    } else if (match) prefetch(`/vaults/${match[1]}?open`);
-}
 
 // A tab opened before a deploy asks for code files that no longer exist.
 // Reload once to pick up the new version instead of showing a blank page.
@@ -34,15 +24,33 @@ addEventListener('vite:preloadError', event => { event.preventDefault(); void lo
 setTimeout(() => sessionStorage.removeItem('docs-reloaded'), 10_000);
 
 // Home paints from the small entry bundle; the editor and share page load on demand.
-const VaultPage = lazy(() => load(() => import('./pages/vault.tsx')).then(m => ({ default: m.VaultPage })));
 const Share = lazy(() => load(() => import('./pages/share.tsx')).then(m => ({ default: m.Share })));
-const page = (element: React.ReactNode) => <Suspense fallback={<div className="h-[60px] border-b" />}>{element}</Suspense>;
+const page = (element: React.ReactNode) => <Suspense fallback={<div className="h-14" />}>{element}</Suspense>;
 
 const router = createBrowserRouter([
     { path: '/', element: <Home /> },
     { path: '/vaults', element: <Home /> },
-    // Each vault is one page; switching notes never reloads.
-    { path: '/vaults/:vault', element: page(<VaultPage />) },
+    // Keep the current page until the tree, first note and editor code are ready.
+    // In-vault note switches still use the editor's own cache.
+    {
+        path: '/vaults/:vault',
+        lazy: { Component: () => load(() => import('./pages/vault.tsx')).then(m => m.VaultPage) },
+        shouldRevalidate: ({ currentParams, nextParams }) => currentParams.vault !== nextParams.vault,
+        loader: async ({ params, request }) => {
+            const path = `/vaults/${Number(params.vault)}`;
+            const file = Number(new URL(request.url).searchParams.get('file'));
+            const { signal } = request;
+            try {
+                if (!file) return await api<VaultResponse>(`${path}?open`, { signal });
+                const [vault, note] = await Promise.all([
+                    api<VaultResponse>(path, { signal }),
+                    api<Note>(`${path}/nodes/${file}`, { signal, quiet: true }).catch(() => undefined),
+                ]);
+                if (note?.kind !== 'note') return redirect(path);
+                return { ...vault, open: note };
+            } catch { return redirect('/'); }
+        },
+    },
     { path: '/share/:token', element: page(<Share />) },
     { path: '*', element: <Home /> },
 ]);

@@ -3,11 +3,13 @@
 import Collaboration from '@tiptap/extension-collaboration';
 import CollaborationCaret from '@tiptap/extension-collaboration-caret';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
-import { generateHTML, getSchema, type JSONContent } from '@tiptap/core';
+import { getSchema, type JSONContent } from '@tiptap/core';
+import { DOMSerializer } from '@tiptap/pm/model';
 import { initProseMirrorDoc } from '@tiptap/y-tiptap';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { extensions as schemaExtensions, markdown } from '../../shared/schema.ts';
+import { markdown, schema, slug } from '../../shared/schema.ts';
+import type { Heading } from '../components/contents.tsx';
 import { api, type Note, type User } from '../api.ts';
 import { isImageFile } from '../tree.ts';
 import { cn } from '../ui.tsx';
@@ -29,8 +31,30 @@ function head(text: string, limit = 20_000) {
     return text;
 }
 
-export function NoteView({ note, user, editable, links, file, openLink, linkExists, onEditor, onPresence, onStatus }: {
+// Build the outline from the same first screenfuls as the preview, before sync.
+export function previewOf(text: string) {
+    const headings: Heading[] = [];
+    try {
+        const doc = schema.nodeFromJSON(markdown.parse(head(text)));
+        const container = document.createElement('div');
+        container.append(DOMSerializer.fromSchema(schema).serializeFragment(doc.content));
+        const seen = new Map<string, number>();
+        for (const element of container.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+            const text = element.textContent;
+            const base = slug(text) || 'section';
+            const n = seen.get(base) ?? 0;
+            seen.set(base, n + 1);
+            element.id = n ? `${base}-${n}` : base;
+            const level = Number(element.tagName[1]);
+            if (level <= 3) headings.push({ id: element.id, text, level });
+        }
+        return { html: container.innerHTML, headings };
+    } catch { return { html: '', headings }; }
+}
+
+export function NoteView({ note, html, user, editable, links, file, openLink, linkExists, onEditor, onPresence, onStatus }: {
     note: Note;
+    html: string;
     user: User;
     editable: boolean;
     links: (query: string) => NoteLink[];
@@ -43,13 +67,6 @@ export function NoteView({ note, user, editable, links, file, openLink, linkExis
 }) {
     const [session, setSession] = useState<Session>();
     const [ready, setReady] = useState(false);
-    // Let the read-only preview paint before building the live editor.
-    const [painted, setPainted] = useState(false);
-    useEffect(() => {
-        setPainted(false);
-        const frame = requestAnimationFrame(() => setTimeout(() => setPainted(true), 0));
-        return () => cancelAnimationFrame(frame);
-    }, [note.id]);
     useEffect(() => {
         let alive = true;
         let current: Session | undefined;
@@ -68,21 +85,15 @@ export function NoteView({ note, user, editable, links, file, openLink, linkExis
         return () => { alive = false; cancelAnimationFrame(frame); current?.destroy(); setSession(undefined); };
     }, [note.id]);
 
-    // Instant read-only render of the first screenfuls from the Markdown the
-    // API already returned; the live editor fills in the rest.
-    const html = useMemo(() => {
-        try { return generateHTML(markdown.parse(head(note.markdown)), schemaExtensions); } catch { return ''; }
-    }, [note.id]);
-
     return (
         <div className="note prose prose-neutral dark:prose-invert relative max-w-none" data-ready={ready}>
-            {!ready && <div className="ProseMirror" aria-busy="true" onClick={event => {
+            {!ready && <div className="ProseMirror" aria-busy="true" data-edit-preview={editable} onClick={event => {
                 const anchor = (event.target as HTMLElement).closest('a');
                 const href = anchor?.getAttribute('href');
                 if (href && openLink(href)) event.preventDefault();
             }} dangerouslySetInnerHTML={{ __html: html }} />}
             {/* Mount once synced, so the editor binds to the full document. */}
-            {session && painted && ready && (
+            {session && ready && (
                 <Live key={note.id} note={note} session={session} user={user} editable={editable} links={links} file={file} openLink={openLink} linkExists={linkExists} onEditor={onEditor} onPresence={onPresence} />
             )}
         </div>

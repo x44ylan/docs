@@ -6,8 +6,9 @@
     <meta name="apple-mobile-web-app-title" content="Docs">
     <meta name="robots" content="noindex">
     <link rel="apple-touch-icon" href="./touch.png" sizes="180x180">
-    <link id="icon-png" rel="icon" type="image/png" href="./icon.png" sizes="32x32">
-    <link id="icon-svg" rel="icon" type="image/svg+xml" href="./icon-light.svg">
+    <link rel="icon" type="image/png" href="./icon.png" sizes="32x32">
+    <link rel="icon" type="image/svg+xml" href="./icon-light.svg" media="(prefers-color-scheme: light)">
+    <link rel="icon" type="image/svg+xml" href="./icon-dark.svg" media="(prefers-color-scheme: dark)">
     <title>Docs</title>
     <script>
         (() => {
@@ -17,8 +18,6 @@
             if (requested === 'dark' || requested === 'light') theme = requested;
             const dark = theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
             document.documentElement.classList.toggle('dark', dark);
-            document.getElementById('icon-svg').href = dark ? './icon-dark.svg' : './icon-light.svg';
-            document.getElementById('icon-png').href = dark ? './icon-dark.png' : './icon.png';
         })();
     </script>
 </head>

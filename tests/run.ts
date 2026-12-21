@@ -547,10 +547,10 @@ try {
 
     // --- Browser ----------------------------------------------------------
     browser = await chromium.launch();
-    const open = async (viewport: { width: number; height: number }, who = alex, theme: 'light' | 'dark' = 'light') => {
+    const open = async (viewport: { width: number; height: number }, who = alex, theme: 'light' | 'dark' = 'light', touch = false) => {
         // Like Cloudflare: the CF_Authorization cookie rides on every request,
         // including the WebSocket upgrade.
-        const context = await browser!.newContext({ viewport, colorScheme: theme });
+        const context = await browser!.newContext({ viewport, colorScheme: theme, hasTouch: touch, isMobile: touch });
         await context.addCookies([{ name: 'CF_Authorization', value: who, url: base }]);
         // Top-level page only: sandboxed preview frames have no storage.
         await context.addInitScript(() => { if (window === window.top && !localStorage.getItem('mode')) localStorage.setItem('mode', 'edit'); });
@@ -561,6 +561,19 @@ try {
         return { page, errors };
     };
     const editorReady = (page: Page, timeout = 10_000) => page.locator('.note .ProseMirror[contenteditable="true"]').waitFor({ timeout });
+    // Keep one line below the navbar and the formatting toolbar unframed.
+    const checkNavbar = async (page: Page) => {
+        const bar = page.locator('header');
+        const style = await bar.evaluate(el => {
+            const label = el.querySelector('[aria-current="page"], [aria-label$=", show notes"], input') ?? el;
+            const type = getComputedStyle(label);
+            return { border: getComputedStyle(el).borderBottomWidth, size: type.fontSize, family: type.fontFamily };
+        });
+        assert.equal(style.border, '1px');
+        assert.equal(style.size, '13px');
+        assert.match(style.family, /mono/i);
+        assert.ok(await bar.locator('[role="toolbar"]').evaluateAll(bars => bars.every(el => getComputedStyle(el).borderTopWidth === '0px')));
+    };
 
     await check('regression: a slow note switch cannot leave the previous note editable', async () => {
         const first = await mcp('create', { vaultId: vault.id, name: 'Slow first', content: 'First body' });
@@ -590,11 +603,11 @@ try {
         await page.route('**/api/search?*', async route => {
             const name = new URL(route.request().url()).searchParams.get('q');
             if (name === 'Earlier') await pending;
-            await route.fulfill({ json: [{ id: name === 'Earlier' ? main : child.id, name, vault_id: vault.id, vault: 'Labs', snippet: '' }] });
+            await route.fulfill({ json: [{ id: name === 'Earlier' ? main : child.id, name, path: `/${name}.md`, vault_id: vault.id, vault: 'Labs', snippet: '' }] });
         });
         await page.keyboard.press('ControlOrMeta+k');
         const input = page.getByPlaceholder('Search notes');
-        const sent = page.waitForRequest('**/api/search?q=Earlier');
+        const sent = page.waitForRequest('**/api/search?paths=1&q=Earlier');
         await input.fill('Earlier');
         await sent;
         await input.fill('Latest');
@@ -608,8 +621,13 @@ try {
         await page.context().close();
     });
 
+    // Filtered runs skip the earlier sign-in and sharing scenarios.
+    const inviteSam = async () => {
+        await call('GET', '/home', undefined, sam);
+        assert.equal((await call('POST', `/vaults/${vault.id}/members`, { email: 'sam@example.test' })).status, 204);
+    };
     await check('browser: two people see each other typing, with named cursors', async () => {
-        await call('POST', `/vaults/${vault.id}/members`, { email: 'sam@example.test' });
+        await inviteSam();
         const a = await open({ width: 1280, height: 800 });
         const b = await open({ width: 1280, height: 800 }, sam);
         await a.page.goto(`${base}/vaults/${vault.id}?file=${child.id}`);
@@ -633,7 +651,35 @@ try {
         await a.page.context().close(); await b.page.context().close();
     });
 
+    // The offline dot must follow the title even when it truncates, stay clear of
+    // the action buttons, and disappear when connectivity returns.
+    await check('browser: connection dot follows the title on desktop and phone', async () => {
+        const { page, errors } = await open({ width: 1440, height: 844 });
+        const item = await mcp('create', { vaultId: vault.id, name: 'Connection status on a long note title', content: 'Offline check' });
+        await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+        await editorReady(page);
+        const dot = page.getByRole('status', { name: 'Offline' });
+        await page.context().setOffline(true);
+        await dot.waitFor({ timeout: 3000 });
+        for (const width of [1440, 390, 320]) {
+            await page.setViewportSize({ width, height: 844 });
+            const title = page.getByRole('navigation', { name: 'Breadcrumb' }).locator(width === 1440 ? '[aria-current=page]' : 'button[aria-label$=", show notes"]');
+            const label = (await title.boundingBox())!;
+            const mark = (await dot.locator('span').boundingBox())!;
+            const tools = (await page.getByRole('button', { name: 'Formatting' }).boundingBox())!;
+            const gap = mark.x - label.x - label.width;
+            assert.ok(gap >= 0 && gap <= 12, `dot is ${gap}px from title at ${width}px`);
+            assert.ok(mark.x + mark.width <= tools.x);
+            await page.screenshot({ path: `${artifacts}/offline-${width}.png` });
+        }
+        await page.context().setOffline(false);
+        await dot.waitFor({ state: 'detached', timeout: 15000 });
+        await call('DELETE', `/vaults/${vault.id}/nodes/${item.id}`);
+        assert.deepEqual(errors, []);
+    });
+
     await check('browser: tree changes by others and agents appear live; offline edits sync on reconnect', async () => {
+        await inviteSam();
         const { page, errors } = await open({ width: 1440, height: 900 });
         await page.goto(`${base}/vaults/${vault.id}?file=${main}`);
         await editorReady(page);
@@ -699,6 +745,56 @@ try {
         }
     });
 
+    // Exercise actual input: scroll locks, overlays, and nested scroll containers
+    // can block gestures even when setting main.scrollTop directly works.
+    await check('browser: scrolling long notes by wheel and touch', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Scroll probe', content:
+            '# Start\n\n' + 'First paragraph.\n\n'.repeat(60) + '## Middle\n\n' + 'Second paragraph.\n\n'.repeat(60) + '## End\n' });
+        const token = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
+        const failures: string[] = [];
+        try {
+            for (const width of [1440, 390]) {
+                const { page, errors } = await open({ width, height: 844 });
+                const cdp = await page.context().newCDPSession(page);
+                if (width === 390) await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+                const main = page.locator('main');
+                for (const mode of ['edit', 'read', 'shared']) {
+                    if (mode === 'shared') await page.goto(`${base}/share/${token}?file=${item.id}`);
+                    else await page.goto(`${base}/vaults/${vault.id}?file=${item.id}&mode=${mode}`);
+                    await page.locator(mode === 'shared' ? 'article h1' : `.note .ProseMirror[contenteditable=${mode === 'edit'}] h1`).waitFor();
+                    const rail = page.getByRole('navigation', { name: 'On this page' });
+                    if (width === 1440) await rail.waitFor();
+                    const checkScroll = async (target: string, x: number, y: number) => {
+                        const before = await main.evaluate(el => el.scrollTop);
+                        if (width === 390) {
+                            await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+                            for (let i = 1; i <= 8; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 35 * i }] });
+                            await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+                        } else {
+                            await page.mouse.move(x, y);
+                            await page.mouse.wheel(0, 360);
+                        }
+                        try {
+                            await page.waitForFunction(top => document.querySelector('main')!.scrollTop > top + 80, before, { timeout: 1500 });
+                        } catch {
+                            failures.push(`${mode} ${width} ${target}: ${before} → ${await main.evaluate(el => el.scrollTop)}`);
+                        }
+                        assert.equal(await page.evaluate(() => scrollY), 0);
+                    };
+                    await checkScroll('document', width / 2, 550);
+                    if (width === 1440) {
+                        const box = (await rail.boundingBox())!;
+                        await checkScroll('outline', box.x + 60, box.y + box.height - 50);
+                        await checkScroll('margin', 280, 460);
+                    }
+                }
+                assert.deepEqual(errors, []);
+                await page.context().close();
+            }
+            assert.deepEqual(failures, []);
+        } finally { await call('DELETE', `/vaults/${vault.id}/nodes/${item.id}`); }
+    });
+
     // Outline failures: cramped layouts, stale active sections, broken jumps,
     // mobile access, live heading edits, and an empty rail after switching notes.
     await check('browser: right contents follows scrolling, edits and viewport changes', async () => {
@@ -754,6 +850,15 @@ try {
         assert.equal(await rail.getByRole('button', { name: 'Details', exact: true }).count(), 0);
         await mcp('update', { noteId: note.id, operation: 'replace', content: Array.from({ length: 60 }, (_, i) => `## Section ${i + 1}\n\nText.\n`).join('\n') });
         await rail.getByRole('button', { name: 'Section 60', exact: true }).waitFor({ state: 'attached' });
+        // A long outline consumes the wheel until it reaches the edge, then the note takes over.
+        const top = await page.locator('main').evaluate(el => el.scrollTop);
+        await rail.hover();
+        await page.mouse.wheel(0, 320);
+        await page.waitForFunction(() => document.querySelector('.page-outline')!.scrollTop > 100, undefined, { timeout: 2000 });
+        assert.equal(await page.locator('main').evaluate(el => el.scrollTop), top);
+        await rail.evaluate(el => { el.scrollTop = el.scrollHeight; });
+        await page.mouse.wheel(0, 320);
+        await page.waitForFunction(start => document.querySelector('main')!.scrollTop > start + 100, top, { timeout: 2000 });
         await rail.getByRole('button', { name: 'Section 60', exact: true }).click();
         await page.waitForFunction(() => document.querySelector('[aria-current="location"]')?.textContent === 'Section 60');
         assert.ok((await rail.boundingBox())!.y >= 55, 'long outline remains within the page');
@@ -968,7 +1073,7 @@ try {
         assert.equal((await page.evaluate(() => navigator.clipboard.readText())).trim(), saved.trim());
         await page.getByRole('button', { name: 'More' }).click();
         await page.getByRole('menuitem', { name: 'Pin' }).click();
-        await page.getByRole('list', { name: 'Pinned' }).getByText('Labs').waitFor();
+        await page.getByRole('list', { name: 'Pinned' }).getByText('Labs', { exact: true }).waitFor();
         await page.locator('.note a', { hasText: 'Grand' }).click();
         await page.waitForFunction(() => document.title === 'Grand', undefined, { timeout: 5000 }).catch(async error => {
             await page.screenshot({ path: `${artifacts}/debug-link.png` });
@@ -1031,8 +1136,62 @@ try {
         await page.context().close();
     });
 
-    // Home: collapsed mobile widths, long names, duplicate pins, missing dates,
-    // wrong note targets, and search/create controls hidden behind menus.
+    // Phone search: small tap targets, keyboard covering results, stale queries,
+    // and the drawer still covering the selected note after a same-vault jump.
+    await check('browser: phone search opens the result and dismisses the drawer', async () => {
+        for (const width of [430, 390, 320]) {
+            const { page, errors } = await open({ width, height: 740 }, alex, width === 390 ? 'dark' : 'light', true);
+            await page.goto(base);
+            const home = page.getByPlaceholder('Search', { exact: true });
+            await home.tap();
+            await page.keyboard.insertText('Labs');
+            await page.getByRole('button', { name: 'Clear' }).tap();
+            assert.equal(await home.inputValue(), '');
+            assert.ok(await home.evaluate(el => el === document.activeElement));
+            await page.keyboard.insertText('Child');
+            await page.locator(`a[href="/vaults/${vault.id}?file=${child.id}"]`).tap();
+            await editorReady(page);
+            const drawer = page.getByRole('navigation', { name: 'Notes', exact: true });
+            const search = drawer.getByRole('button', { name: 'Search notes' });
+            const field = page.getByPlaceholder('Search notes');
+            await page.getByRole('button', { name: 'Child, show notes' }).tap();
+            await search.tap();
+            await field.waitFor();
+            assert.ok(await field.evaluate(el => el === document.activeElement));
+            const dialog = page.getByRole('dialog', { name: 'Search', exact: true });
+            assert.equal(await dialog.getByRole('option').count(), 0, 'empty phone search must not select a command');
+            assert.equal(await field.evaluate(el => getComputedStyle(el).outlineStyle), 'none');
+            await page.screenshot({ path: `${artifacts}/search-empty-${width}.png` });
+            await page.keyboard.press('Enter');
+            assert.ok(await dialog.isVisible());
+            await page.keyboard.insertText('Labs');
+            const result = dialog.getByRole('option').filter({ hasText: 'Labs/Labs.md' }).first();
+            await result.waitFor();
+            assert.equal(await dialog.getByText('Vaults', { exact: true }).count(), 0);
+            await result.tap();
+            await page.waitForURL(`**file=${main}`, { timeout: 4000 });
+            await editorReady(page);
+            await drawer.waitFor({ state: 'hidden', timeout: 1500 });
+            await page.getByRole('button', { name: 'Labs, show notes' }).tap();
+            await search.tap();
+            assert.equal(await field.inputValue(), '');
+            await page.setViewportSize({ width, height: 300 });
+            await page.keyboard.insertText('Child');
+            await dialog.getByRole('option').filter({ hasText: 'Child.md' }).first().waitFor();
+            const bounds = (await dialog.boundingBox())!;
+            assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 300 && bounds.width <= width);
+            assert.ok(await field.evaluate(el => parseFloat(getComputedStyle(el).fontSize) >= 16));
+            await page.screenshot({ path: `${artifacts}/search-phone-${width}.png` });
+            await dialog.getByRole('button', { name: 'Cancel' }).tap();
+            await dialog.waitFor({ state: 'hidden' });
+            await drawer.waitFor();
+            assert.deepEqual(errors, []);
+            await page.context().close();
+        }
+    });
+
+    // Home: stale shortcuts, mixed type, wrong theme, duplicate pins, inaccessible
+    // vault actions, narrow screens, and keyboard navigation opening the wrong note.
     await check('browser: home lists vaults and notes on desktop and phone', async () => {
         const box = (await call('POST', '/vaults', { name: 'Design library' })).data;
         await call('PATCH', `/vaults/${box.id}/share`, { link: true });
@@ -1045,27 +1204,52 @@ try {
                 const { page, errors } = await open({ width, height: 850 }, alex, theme);
                 await page.goto(base);
                 const pinned = page.getByRole('region', { name: 'Pinned' });
-                const recent = page.getByRole('region', { name: 'Recently updated' });
+                const search = page.getByPlaceholder('Search', { exact: true });
+                await search.waitFor({ timeout: 3000 });
                 const target = (id: number) => `a[href="/vaults/${box.id}?file=${id}"]`;
-                await recent.locator(target(item.id)).waitFor({ timeout: 3000 });
-                assert.match(await page.locator(`a[href="/vaults/${box.id}"]`).textContent() ?? '', /Link shared/);
-                assert.ok(await pinned.locator(target(pin.id)).isVisible());
-                assert.equal(await recent.locator(target(pin.id)).count(), 0);
-                assert.equal(await recent.locator(target(item.id)).locator('time[datetime]').count(), 1);
-                const rows = await recent.getByRole('listitem').evaluateAll(els => els.map(el => el.getBoundingClientRect().top));
-                assert.ok(rows.length >= 2 && rows.every((top, i) => i === 0 || top > rows[i - 1]));
+                await pinned.locator(target(pin.id)).waitFor({ timeout: 3000 });
+                assert.equal(await pinned.locator(target(pin.id)).textContent(), 'Design library/Project brief.md');
+                assert.equal(await page.locator('main h1, main h2, main time, [aria-label="Recently updated"]').count(), 0);
+                assert.equal(await page.locator(target(item.id)).count(), 0);
+                const vaultLink = page.locator(`a[href="/vaults/${box.id}"]`);
+                assert.match(await vaultLink.getAttribute('title') ?? '', /Link shared/);
+                assert.equal(await page.locator('header kbd').count(), 0);
+                const fonts = await page.locator('main input, main button, main a').evaluateAll(els => els.map(el => getComputedStyle(el).font));
+                assert.ok(fonts.length && fonts.every(font => font === fonts[0] && /13px.*mono/i.test(font)), JSON.stringify(fonts));
                 assert.ok(await page.evaluate(() => document.querySelector('main')!.scrollWidth <= innerWidth));
                 await page.screenshot({ path: `${artifacts}/home-list-${width}-${theme}.png` });
+                const mode = theme === 'dark' ? 'Light mode' : 'Dark mode';
+                await page.getByRole('button', { name: mode }).click();
+                await page.getByRole('button', { name: theme === 'dark' ? 'Dark mode' : 'Light mode' }).click();
+                // Quiet controls must stay reachable with a keyboard and on narrow screens.
+                const actions = page.getByRole('button', { name: 'Actions for Design library' });
+                if (width > 1000) {
+                    await vaultLink.focus();
+                    await page.keyboard.press('Tab');
+                    assert.ok(await actions.evaluate(el => el === document.activeElement && getComputedStyle(el).opacity === '1'));
+                    await page.keyboard.press('Enter');
+                } else {
+                    assert.equal(await actions.evaluate(el => getComputedStyle(el).opacity), '1');
+                    await actions.click();
+                }
+                await page.getByRole('menuitem', { name: 'Rename' }).waitFor();
+                await page.keyboard.press('Escape');
                 await page.getByRole('button', { name: 'New vault', exact: true }).click();
-                await page.getByRole('dialog', { name: 'New vault' }).waitFor();
+                await page.getByRole('dialog', { name: 'New vault' }).getByRole('button', { name: 'Import' }).waitFor();
                 await page.keyboard.press('Escape');
-                if (width > 1000) await page.keyboard.press('ControlOrMeta+k');
-                else await page.getByRole('button', { name: 'Search notes and vaults' }).click();
-                const search = page.getByRole('dialog', { name: 'Search' });
-                await search.getByRole('combobox').fill('Meeting minutes');
-                await search.getByRole('option', { name: /Meeting minutes/ }).first().waitFor();
+                for (const key of ['ControlOrMeta+l', 'ControlOrMeta+k', '/']) {
+                    await vaultLink.focus();
+                    await page.keyboard.press(key);
+                    assert.ok(await search.evaluate(el => el === document.activeElement), key);
+                }
+                await search.fill('Research notes');
+                await page.locator(target(item.id)).waitFor();
                 await page.keyboard.press('Escape');
-                await recent.locator(target(reference.id)).click();
+                assert.equal(await search.inputValue(), '');
+                await search.fill('Meeting minutes');
+                await page.locator(target(reference.id)).waitFor();
+                await page.keyboard.press('ArrowDown');
+                await page.keyboard.press('Enter');
                 await page.waitForURL(`**/vaults/${box.id}?file=${reference.id}`);
                 await editorReady(page);
                 assert.deepEqual(errors, []);
@@ -1076,32 +1260,270 @@ try {
         }
     });
 
+    // Directory: lazy loading, retry, nested paths, ambiguous attachment names, scoped
+    // search, back navigation and long names on small screens.
+    await check('browser: home directory browses and opens nested files', async () => {
+        const box = (await call('POST', '/vaults', { name: 'Studio' })).data;
+        const path = `/vaults/${box.id}`;
+        try {
+            const folder = (await call('POST', `${path}/nodes`, { name: 'Sketches', kind: 'folder' })).data;
+            const create = async (name: string, parent_id: number) => (await call('POST', `${path}/nodes`, { name, parent_id })).data;
+            const two = await create('Draft 2', folder.id);
+            const ten = await create('Draft 10', folder.id);
+            const nested = await create('Typography and spacing for the new mobile navigation', two.id);
+            const form = new FormData();
+            const image = readFileSync('public/icon.png');
+            form.set('file', new File([image], 'Mock #1.png', { type: 'image/png' }));
+            const uploaded = await fetch(`${base}/api${path}/nodes/${two.id}/files`, { method: 'POST', headers: { 'cf-access-jwt-assertion': alex }, body: form });
+            assert.equal(uploaded.status, 201);
+            const attachment = await uploaded.json();
+            assert.equal((await call('GET', `${path}/nodes`, undefined, sam)).status, 404);
+            assert.equal((await call('GET', `${path}/nodes/${attachment.id}/content`, undefined, sam)).status, 404);
+            assert.equal((await call('GET', `/vaults/${vault.id}/nodes/${attachment.id}/content`)).status, 404);
+            assert.equal((await call('GET', `${path}/nodes/${two.id}/content`)).status, 404);
+            const listing = (await call('GET', `${path}/nodes`)).data;
+            assert.ok(Array.isArray(listing) && listing.every(row => !('markdown' in row) && !('share_token' in row)));
+            for (const [width, theme] of [[1440, 'light'], [390, 'dark'], [320, 'light']] as const) {
+                const { page, errors } = await open({ width, height: 850 }, alex, theme);
+                const directory = page.getByRole('main');
+                const studio = directory.getByRole('link', { name: /^Studio\// });
+                const browse = async () => {
+                    await directory.getByRole('button', { name: 'Actions for Studio' }).click();
+                    await page.getByRole('menuitem', { name: 'Browse files' }).click();
+                };
+                const note = (id: number) => directory.locator(`a[href="${path}?file=${id}"]`);
+                let requests = 0;
+                await page.route(`**/api${path}/nodes`, route => {
+                    if (++requests === 1 && width === 1440) return route.fulfill({ status: 503, json: {} });
+                    return route.continue();
+                });
+                await page.goto(base);
+                await studio.waitFor({ timeout: 3000 });
+                assert.equal(requests, 0);
+                await browse();
+                if (width === 1440) await directory.getByRole('button', { name: 'Retry' }).click();
+                await note(nested.id).waitFor();
+                assert.equal(await note(nested.id).textContent(), `Sketches/Draft 2/${nested.name}.md`);
+                assert.ok((await note(two.id).boundingBox())!.y < (await note(ten.id).boundingBox())!.y);
+                assert.ok(await page.evaluate(() => document.querySelector('main')!.scrollWidth <= innerWidth));
+                await page.screenshot({ path: `${artifacts}/home-directory-${width}-${theme}.png` });
+                const file = directory.getByRole('link', { name: /Mock #1\.png/ });
+                const download = await page.request.get(await file.evaluate(el => (el as HTMLAnchorElement).href));
+                assert.deepEqual(await download.body(), image);
+                const field = page.getByPlaceholder('Studio/');
+                await field.fill('Draft 2/Typo');
+                assert.ok(await note(nested.id).isVisible());
+                assert.equal(await note(ten.id).count(), 0);
+                assert.equal(requests, width === 1440 ? 2 : 1);
+                await page.keyboard.press('Escape');
+                await note(ten.id).waitFor();
+                await page.getByRole('button', { name: 'Back', exact: true }).click();
+                await browse();
+                await note(nested.id).click();
+                await page.waitForURL(`**${path}?file=${nested.id}`);
+                await editorReady(page);
+                assert.deepEqual(errors, []);
+                await page.context().close();
+            }
+        } finally { await call('DELETE', path); }
+    });
+
+    // Review the same note on private and shared pages: look for mismatched fonts,
+    // duplicate labels, illegible selection, clipped paths, or missing mobile actions.
+    await check('browser: notebook keeps navigation and document styles separate', async () => {
+        const folder = (await call('POST', `/vaults/${vault.id}/nodes`, { name: 'Engineering', kind: 'folder' })).data;
+        const item = await mcp('create', { vaultId: vault.id, parentId: folder.id, name: 'Release notes', content: '# Release notes\n\nKeep a short record of what changed.\n\n## Local development\n\nRun `npm run dev` to start the server.\n\n## Deployment\n\nCheck the service after publishing.' });
+        const token = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
+        try {
+            for (const shared of [false, true]) for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
+                const { page, errors } = await open({ width, height: 844 }, alex, theme);
+                const path = shared ? `/share/${token}` : `/vaults/${vault.id}`;
+                await page.goto(`${base}${path}?file=${item.id}`);
+                await page.locator('.note h1').first().waitFor({ timeout: 8000 });
+                const crumbs = page.getByRole('navigation', { name: 'Breadcrumb' });
+                const tree = page.getByRole('navigation', { name: 'Notes', exact: true });
+                const shot = `${artifacts}/notebook-${shared ? 'share' : 'edit'}-${width}`;
+                assert.equal(await crumbs.textContent(), 'Docs/Labs/Engineering/Release notes');
+                assert.equal(await crumbs.getAttribute('title'), 'Docs/Labs/Engineering/Release notes');
+                assert.equal(await crumbs.getByRole('link', { name: 'Docs home' }).count(), shared ? 0 : 1);
+                assert.ok(await crumbs.getByText('Docs', { exact: true }).isVisible());
+                assert.ok(await crumbs.getByText('Labs', { exact: true }).isVisible());
+                assert.equal(await crumbs.getByText('Engineering', { exact: true }).isVisible(), width === 1440);
+                assert.equal(await page.getByRole('toolbar', { name: 'Formatting' }).count(), 0);
+                await page.screenshot({ path: `${shot}.png` });
+                if (width === 390) await crumbs.getByRole('button', { name: 'Release notes, show notes' }).click();
+                const selected = tree.getByRole('button', { name: 'Release notes', exact: true });
+                await selected.waitFor({ timeout: 3000 });
+                assert.equal(await selected.textContent(), 'Release notes');
+                assert.equal(await selected.getAttribute('title'), 'Release notes');
+                assert.equal(await tree.getByRole('heading').count(), 0);
+                assert.equal(await tree.locator('kbd').count(), 0);
+                assert.equal(await selected.evaluate(el => getComputedStyle(el).font), await crumbs.evaluate(el => getComputedStyle(el).font));
+                assert.ok(await selected.evaluate(el => {
+                    const row = getComputedStyle(el.parentElement!);
+                    return row.backgroundColor !== 'rgba(0, 0, 0, 0)' && row.color === getComputedStyle(document.body).color;
+                }));
+                assert.ok(await page.locator('.note').first().evaluate(el => getComputedStyle(el).fontSize === '15px' && !/mono/i.test(getComputedStyle(el).fontFamily)));
+                if (width === 390) {
+                    const box = (await tree.boundingBox())!;
+                    assert.ok(box.x >= 0 && box.x + box.width <= width);
+                    await page.screenshot({ path: `${shot}-tree.png` });
+                }
+                if (!shared) {
+                    await tree.getByRole('button', { name: 'Search notes', exact: true }).click();
+                    await page.getByPlaceholder('Search notes').fill('Release notes');
+                    await page.getByRole('option').filter({ hasText: 'Labs/Engineering/Release notes.md' }).first().waitFor({ timeout: 4000 });
+                    await page.keyboard.press('Escape');
+                    await page.keyboard.press('ControlOrMeta+l');
+                    await page.getByPlaceholder('Search notes').waitFor({ timeout: 2000 });
+                    if (width === 1440) await page.getByRole('option', { name: 'New note', exact: true }).waitFor({ timeout: 2000 });
+                    await page.keyboard.press('Escape');
+                    await tree.getByRole('button', { name: 'New note', exact: true }).click();
+                    await page.getByRole('dialog').getByRole('textbox').waitFor();
+                    await page.keyboard.press('Escape');
+                    await tree.getByRole('button', { name: 'Vault menu' }).click();
+                    await page.getByRole('menuitem', { name: 'New folder' }).waitFor();
+                }
+                assert.deepEqual(errors, []);
+                await page.context().close();
+            }
+        } finally { await call('DELETE', `/vaults/${vault.id}/nodes/${folder.id}`); }
+    });
+
+    // Catch navigation, refetching, remounts, scroll jumps and tab-icon churn.
+    await check('browser: theme switches in place in a scrolled note', async () => {
+        const item = await mcp('create', { vaultId: vault.id, name: 'Theme check', content: '# Theme\n\n' + 'Body text.\n\n'.repeat(90) });
+        const traces = [];
+        try {
+            for (const width of [1440, 390]) {
+                const { page, errors } = await open({ width, height: 844 }, alex, 'light', width === 390);
+                await page.goto(`${base}/vaults/${vault.id}?file=${item.id}`);
+                await editorReady(page);
+                const editor = page.locator('.note .ProseMirror[contenteditable=true]');
+                await editor.locator('p').nth(40).click();
+                await page.keyboard.insertText('Keep this');
+                const before = await editor.elementHandle();
+                const top = await page.locator('main').evaluate(el => el.scrollTop);
+                assert.ok(top > 200);
+                const requests: string[] = [];
+                page.on('request', r => { if (r.isNavigationRequest() || r.url().includes('/api/')) requests.push(new URL(r.url()).pathname); });
+                const icons = await page.evaluate(() => [...document.querySelectorAll<HTMLLinkElement>('link[rel=icon]')].map(el => el.href));
+                // Toggle twice in one menu, then dismiss it explicitly.
+                const more = page.getByRole('button', { name: 'More', exact: true });
+                if (width === 390) await more.tap(); else await more.click();
+                for (const dark of [true, false]) {
+                    const theme = page.getByRole('menuitem', { name: dark ? 'Dark mode' : 'Light mode' });
+                    if (width === 390) await theme.tap(); else await theme.click();
+                    await page.waitForFunction(value => document.documentElement.classList.contains('dark') === value, dark, { timeout: 2000 });
+                    await page.getByRole('menuitem', { name: dark ? 'Light mode' : 'Dark mode' }).waitFor({ timeout: 2000 });
+                    await page.screenshot({ path: `${artifacts}/theme-${width}-${dark ? 'dark' : 'light'}.png` });
+                    const after = await page.evaluate(() => [...document.querySelectorAll<HTMLLinkElement>('link[rel=icon]')].map(el => el.href));
+                    traces.push({ width, dark, requests: [...requests], sameEditor: await editor.evaluate((el, old) => el === old, before),
+                        scrollChange: await page.locator('main').evaluate(el => el.scrollTop) - top, iconsChanged: after.some((href, i) => href !== icons[i]) });
+                    assert.ok((await editor.innerText()).includes('Keep this'));
+                }
+                if (width === 390) await page.touchscreen.tap(20, 700); else await page.keyboard.press('Escape');
+                await page.getByRole('menu').waitFor({ state: 'hidden', timeout: 2000 });
+                assert.deepEqual(errors, []);
+                await page.context().close();
+            }
+            writeFileSync(`${artifacts}/theme.json`, JSON.stringify(traces, null, 2));
+            for (const trace of traces) {
+                assert.deepEqual(trace.requests, []);
+                assert.ok(trace.sameEditor);
+                assert.equal(trace.scrollChange, 0);
+                assert.equal(trace.iconsChanged, false);
+            }
+        } finally { await call('DELETE', `/vaults/${vault.id}/nodes/${item.id}`); }
+    });
+
+    // Theme belongs in More, persists across reload, and stays out of Profile.
+    // The name field should match the label on phones and still accept edits.
+    await check('browser: profile opens from More and saves the display name', async () => {
+        for (const width of [1440, 390]) {
+            const { page, errors } = await open({ width, height: 844 }, alex, 'light', width === 390);
+            try {
+                await page.goto(`${base}/vaults/${vault.id}?file=${main}`);
+                await editorReady(page);
+                const more = page.getByRole('button', { name: 'More', exact: true });
+                const theme = (name: string) => page.getByRole('menuitem', { name, exact: true });
+                const dialog = page.getByRole('dialog', { name: 'Profile' });
+                const name = dialog.getByRole('textbox', { name: 'Display name' });
+                const show = async () => {
+                    await page.getByRole('menuitem', { name: 'Profile' }).click({ timeout: 2000 });
+                    await dialog.getByText('alex@example.test').waitFor();
+                    assert.ok(await name.evaluate(el => el instanceof HTMLInputElement && document.activeElement !== el && el.selectionStart === el.selectionEnd), 'opening Profile should leave the name unselected');
+                };
+                await more.click();
+                await show();
+                assert.equal(await dialog.getByRole('button', { name: /^(Light|Dark) mode$/ }).count(), 0);
+                await page.screenshot({ path: `${artifacts}/profile-${width}.png` });
+                await page.keyboard.press('Tab');
+                assert.ok(await name.evaluate(el => document.activeElement === el));
+                const size = await name.evaluate(el => {
+                    const style = getComputedStyle(el);
+                    return parseFloat(style.fontSize) * el.getBoundingClientRect().width / parseFloat(style.width);
+                });
+                assert.ok(Math.abs(size - 13) < 0.1, `display name renders at ${size}px`);
+                await name.fill('  ');
+                assert.ok(await dialog.getByRole('button', { name: 'Save' }).isDisabled());
+                await dialog.getByRole('button', { name: 'Cancel' }).click();
+                await more.click();
+                await theme('Dark mode').waitFor({ timeout: 2000 });
+                await page.screenshot({ path: `${artifacts}/theme-menu-${width}.png` });
+                await theme('Dark mode').click();
+                assert.ok(await page.evaluate(() => document.documentElement.classList.contains('dark')));
+                await show();
+                assert.equal(await name.inputValue(), 'Alex');
+                await name.fill('Alexandra');
+                await dialog.getByRole('button', { name: 'Save' }).click();
+                await dialog.waitFor({ state: 'hidden' });
+                await page.reload();
+                await editorReady(page);
+                assert.ok(await page.evaluate(() => document.documentElement.classList.contains('dark')));
+                await more.click();
+                await theme('Light mode').click({ timeout: 2000 });
+                assert.ok(await page.evaluate(() => !document.documentElement.classList.contains('dark')));
+                await show();
+                assert.equal(await name.inputValue(), 'Alexandra');
+                assert.deepEqual(errors, []);
+            } finally {
+                await page.context().close();
+                await call('PATCH', '/me', { name: 'Alex' });
+            }
+        }
+    });
+
     await check('browser: layout fits 320, 390 and 1440 wide in both themes', async () => {
         for (const width of [320, 390, 1024, 1440]) {
             for (const theme of ['light', 'dark'] as const) {
                 const { page, errors } = await open({ width, height: 844 }, alex, theme);
                 await page.goto(base);
                 await page.getByRole('region', { name: 'Vaults' }).getByRole('link').first().waitFor();
+                await checkNavbar(page);
                 assert.ok(await page.evaluate(() => document.querySelector('main')!.scrollWidth <= innerWidth));
                 await page.screenshot({ path: `${artifacts}/home-${width}-${theme}.png` });
-                // Home and note share one bar: same height, mark, search and account spots.
-                const spots = () => Promise.all(['#app-header', '#app-header a[aria-label="Docs home"]', '#app-header button[aria-label="More"]', '#app-header button[aria-label="User menu"]'].map(s => page.locator(s).boundingBox()));
-                const home = await spots();
+                // Home has compact actions; the editor keeps its full toolbar.
+                const actions = await page.locator('main header button[title]').evaluateAll(els => els.map(el => el.getBoundingClientRect()));
+                assert.equal(actions.length, 2);
+                assert.ok(actions.every(r => r.width >= 44 && r.height >= 44 && r.right <= width));
+                const spots = () => Promise.all(['#app-header', '#app-header a[aria-label="Docs home"]', '#app-header button[aria-label="More"]'].map(s => page.locator(s).boundingBox()));
                 await page.goto(`${base}/vaults/${vault.id}?file=${main}`);
                 await editorReady(page);
                 const note = await spots();
+                assert.deepEqual(await page.locator('#app-header > div:last-child > button').evaluateAll(els => els.map(el => el.ariaLabel)), ['Formatting', 'Read', 'More']);
+                await checkNavbar(page);
                 assert.equal(note[0]?.height, 56);
-                assert.deepEqual(note, home);
+                assert.ok(note.every(r => r && r.x >= 0 && r.x + r.width <= width));
                 const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
                 assert.equal(overflow, false, `horizontal overflow at ${width}`);
                 const buttons = await page.locator('#app-header button, #app-header a').evaluateAll(els => els.filter(e => (e as HTMLElement).offsetWidth).map(e => { const r = e.getBoundingClientRect(); return [r.width, r.right]; }));
                 assert.ok(buttons.every(([w, right]) => w >= 32 && right <= width), JSON.stringify(buttons));
-                if (width < 1024) {
-                    await page.getByRole('button', { name: 'Formatting' }).click();
-                    await page.getByRole('toolbar', { name: 'Formatting' }).waitFor();
-                    await page.screenshot({ path: `${artifacts}/tools-${width}-${theme}.png` });
-                    await page.getByRole('button', { name: 'Close formatting' }).click();
-                }
+                await page.getByRole('button', { name: 'Formatting' }).click();
+                await page.getByRole('toolbar', { name: 'Formatting' }).waitFor();
+                await checkNavbar(page);
+                await page.screenshot({ path: `${artifacts}/tools-${width}-${theme}.png` });
+                await page.getByRole('button', { name: 'Close formatting' }).click();
                 await page.screenshot({ path: `${artifacts}/note-${width}-${theme}.png` });
                 assert.deepEqual(errors, []);
                 await page.context().close();
@@ -1133,6 +1555,64 @@ try {
         }
     });
 
+    // Slow vault response and live sync: no false empty state, duplicate note request,
+    // blank frame, or movement when the outline and editing controls appear.
+    await check('browser: vault opening keeps the first note in place through sync', async () => {
+        const box = (await call('POST', '/vaults', { name: 'Opening' })).data;
+        const path = `/vaults/${box.id}`;
+        const first = await mcp('create', { vaultId: box.id, name: 'Guide', content: '# Guide\n\nRead this first.\n\n## Details\n\nMore text.\n' });
+        const traces = [];
+        try {
+            for (const width of [1440, 390]) {
+                const { page, errors } = await open({ width, height: 844 }, alex, 'light', width === 390);
+                let release!: () => void;
+                const sync = new Promise<void>(resolve => { release = resolve; });
+                await page.routeWebSocket('**/sync', socket => {
+                    const server = socket.connectToServer();
+                    server.onMessage(message => { void sync.then(() => socket.send(message)); });
+                });
+                const requests: string[] = [];
+                await page.route(`**/api${path}**`, async route => {
+                    requests.push(route.request().url().slice(base.length));
+                    await wait(150);
+                    await route.continue();
+                });
+                await page.goto(base);
+                const link = page.locator(`a[href="${path}"]`);
+                await link.waitFor();
+                const sample = await page.evaluateHandle(() => {
+                    const frames: string[] = [];
+                    const record = () => {
+                        const text = document.querySelector('.note p')?.getBoundingClientRect();
+                        const status = text ? `${Math.round(text.x)},${Math.round(text.y)}` : document.querySelector('main.page-scroll')?.textContent?.trim() || (document.querySelector('.home') ? 'home' : 'blank');
+                        if (frames.at(-1) !== status) frames.push(status);
+                        requestAnimationFrame(record);
+                    };
+                    record();
+                    return frames;
+                });
+                if (width === 390) await link.tap(); else await link.click();
+                await page.waitForURL(`**${path}?file=${first.id}`, { timeout: 4000 });
+                await page.locator('.note [aria-busy=true] p').first().waitFor({ timeout: 4000 });
+                await page.screenshot({ path: `${artifacts}/opening-${width}-preview.png` });
+                release();
+                await editorReady(page);
+                if (width === 1440) await page.locator('.page-outline').waitFor();
+                await page.screenshot({ path: `${artifacts}/opening-${width}-live.png` });
+                traces.push({ width, frames: await sample.jsonValue(), requests, errors });
+                await page.context().close();
+            }
+            writeFileSync(`${artifacts}/opening.json`, JSON.stringify(traces, null, 2));
+            for (const { frames, requests, errors } of traces) {
+                assert.deepEqual(requests, [`/api${path}?open`]);
+                assert.deepEqual(errors, []);
+                assert.equal(frames.length, 2, JSON.stringify(frames));
+                assert.equal(frames[0], 'home');
+                assert.match(frames[1], /^\d+,\d+$/);
+            }
+        } finally { await call('DELETE', path); }
+    });
+
     // A matching vault name, numeric titles, folders and trash must not override sidebar order.
     await check('browser: vault opens the first listed note and respects explicit links', async () => {
         const box = (await call('POST', '/vaults', { name: 'Zebra' })).data;
@@ -1148,6 +1628,16 @@ try {
         assert.equal((await opening()).open?.id, second.id);
         assert.equal((await shared()).note.id, second.id);
         const { page, errors } = await open({ width: 1440, height: 900 });
+        // Home should open the first note in one step, including keyboard activation on phones.
+        for (const width of [390, 1440]) {
+            await page.setViewportSize({ width, height: 900 });
+            await page.goto(base);
+            const link = page.getByRole('region', { name: 'Vaults' }).getByRole('link', { name: /^Zebra\// });
+            if (width === 390) await link.press('Enter');
+            else await link.click();
+            await page.waitForURL(`**${path}?file=${second.id}`, { timeout: 4000 });
+            await editorReady(page);
+        }
         await page.goto(`${base}${path}`);
         await editorReady(page);
         assert.equal(new URL(page.url()).searchParams.get('file'), String(second.id));
@@ -1224,21 +1714,27 @@ try {
         await page.goto(`${base}/vaults/${vault.id}?file=${leaf.id}`);
         await editorReady(page);
         const crumbs = page.getByRole('navigation', { name: 'Breadcrumb' });
-        // Editing puts the toolbar in the bar, so the middle folds into "…".
-        assert.equal((await crumbs.innerText()).replace(/\s+/g, ' ').trim(), 'Labs / / Leaf');
+        assert.match(await crumbs.textContent() ?? '', /^Docs\/Labs\/.*Child\/Leaf$/);
+        const home = crumbs.getByRole('link', { name: 'Docs home' });
+        assert.equal(await home.textContent(), 'Docs');
+        assert.equal(await home.locator('svg').count(), 0);
+        await page.getByRole('button', { name: 'Formatting' }).click();
         await crumbs.getByRole('button', { name: 'Show path' }).click();
         await page.getByRole('menuitem', { name: 'Child' }).click();
         await page.waitForURL(`**file=${child.id}`);
         await page.waitForFunction(() => document.title === 'Child');
-        await crumbs.getByRole('button', { name: 'Labs' }).click();
+        if (first.id === main) assert.equal(await crumbs.textContent(), 'Docs/Labs/Child');
+        await crumbs.getByRole('button', { name: 'Labs', exact: true }).first().click();
         await page.waitForURL(`**file=${first.id}`);
         await page.waitForFunction(name => document.title === name, first.name);
-        await crumbs.getByText(first.name, { exact: true }).waitFor();
+        assert.equal(await crumbs.locator('[aria-current="page"]').textContent(), first.name);
         await page.getByRole('link', { name: 'Docs home' }).click();
         await page.getByRole('region', { name: 'Vaults' }).waitFor();
         await page.setViewportSize({ width: 390, height: 844 });
         await page.goto(`${base}/vaults/${vault.id}?file=${leaf.id}`);
         await editorReady(page);
+        assert.ok(await home.isVisible());
+        assert.ok(await crumbs.getByRole('button', { name: 'Labs', exact: true }).first().isVisible());
         await page.getByRole('button', { name: 'Leaf, show notes' }).click();
         await page.getByRole('navigation', { name: 'Notes' }).getByText('Child').waitFor();
         assert.deepEqual(errors, []);
@@ -1352,7 +1848,7 @@ try {
         // Off-screen rows are virtualised; open through search like a user would.
         await page.keyboard.press('ControlOrMeta+k');
         await page.getByPlaceholder('Search notes').fill('Note 10');
-        await page.getByRole('option', { name: /^Note 10 ·/ }).first().click();
+        await page.getByRole('option', { name: /\/Note 10\.md/ }).first().click();
         const switchStart = Date.now();
         await page.waitForFunction(() => document.title === 'Note 10');
         const switchMs = Date.now() - switchStart;
@@ -1363,7 +1859,7 @@ try {
         const normal: number[] = [];
         for (const name of ['Note 3', 'Note 5', 'Note 3', 'Note 5']) {
             const at = Date.now();
-            await tree.locator('[data-node] button', { hasText: new RegExp(`^${name}$`) }).first().click();
+            await tree.getByRole('button', { name, exact: true }).click();
             await page.waitForFunction(n => document.title === n && !!document.querySelector('.note .ProseMirror'), name);
             normal.push(Date.now() - at);
         }
@@ -1460,7 +1956,7 @@ try {
             await page.keyboard.press('Home');
             await page.keyboard.press('Shift+End');
             await page.waitForFunction(() => getSelection()?.toString() === 'Example');
-            if (width < 1024) await page.getByRole('button', { name: 'Formatting', exact: true }).click();
+            await page.getByRole('button', { name: 'Formatting', exact: true }).click();
             const link = page.getByRole('toolbar').getByRole('button', { name: 'Link', exact: true });
             const url = page.getByRole('textbox', { name: 'Link address' });
             await link.click({ timeout: 3000 });
@@ -1642,8 +2138,20 @@ try {
         await frames.last().contentFrame().locator('svg').waitFor({ timeout: 20_000 });
         assert.equal(await frames.count(), 2);
         assert.equal(await page.locator('article [contenteditable="true"]').count(), 0);
+        // A theme change must update both diagrams without reloading their frames or resetting zoom.
+        const svg = frames.first().contentFrame().locator('#stage > svg');
+        const original = await svg.getAttribute('viewBox');
+        await page.getByRole('button', { name: 'Zoom in', exact: true }).first().click();
+        await frames.first().contentFrame().locator(`#stage > svg:not([viewBox="${original}"])`).waitFor({ timeout: 2000 });
+        const zoomed = await svg.getAttribute('viewBox');
+        const navigations: string[] = [];
+        page.on('framenavigated', frame => navigations.push(frame.url().slice(0, 60)));
         await page.getByRole('button', { name: 'Dark mode' }).click();
-        await frames.first().contentFrame().locator('svg').waitFor({ timeout: 20_000 });
+        for (const frame of [frames.first(), frames.last()]) {
+            await frame.contentFrame().locator('body[data-theme="dark"] #stage > svg').waitFor({ timeout: 5000 });
+        }
+        assert.deepEqual(navigations, []);
+        assert.equal(await svg.getAttribute('viewBox'), zoomed);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         await context.close();
     });
@@ -1657,12 +2165,14 @@ try {
         await page.goto(`${base}/share/${shared}?file=${note.id}`);
         const rail = page.getByRole('navigation', { name: 'On this page' });
         await rail.waitFor();
+        await checkNavbar(page);
         const last = rail.getByRole('button', { name: 'Details' }).last();
         await last.click();
         await page.waitForFunction(() => document.querySelectorAll('nav [aria-current="location"]')[0] === document.querySelector('nav[aria-label="On this page"] li:last-child button'));
         assert.ok((await rail.boundingBox())!.x >= (await page.locator('article').boundingBox())!.x + (await page.locator('article').boundingBox())!.width);
         await page.setViewportSize({ width: 390, height: 844 });
         await rail.waitFor({ state: 'hidden' });
+        await checkNavbar(page);
         await page.getByRole('button', { name: 'Contents', exact: true }).click();
         await page.getByRole('list', { name: 'Contents' }).getByRole('button', { name: 'Overview' }).click();
         await page.waitForFunction(() => document.querySelector('main')!.scrollTop < 64);

@@ -11,7 +11,7 @@ export function mermaid(source: string, dark: boolean, id: string): string {
     return `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:${dark ? '#171717' : '#fff'};color:${dark ? '#e5e5e5' : '#171717'};font:14px system-ui}#stage{height:100%;width:100%;touch-action:none;cursor:grab}#stage:active{cursor:grabbing}#stage>svg{display:block;width:100%!important;height:100%!important;max-width:none!important}</style>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#fff;color:#171717;font:14px system-ui}body[data-theme=dark]{background:#171717;color:#e5e5e5}#stage{height:100%;width:100%;touch-action:none;cursor:grab}#stage:active{cursor:grabbing}#stage>svg{display:block;width:100%!important;height:100%!important;max-width:none!important}</style>
 </head><body data-theme="${dark ? 'dark' : 'light'}"><div id="stage"></div>
 <script nonce="${nonce}">
 // The opaque-origin frame has no storage; give the library an in-memory one.
@@ -21,15 +21,15 @@ try { localStorage; } catch { const m = new Map(); Object.defineProperty(window,
 <script nonce="${nonce}">
 (async () => {
     const stage = document.getElementById('stage');
-    try {
-        const source = ${data};
+    const source = ${data};
+    async function render(theme) {
         if (!source.trim()) throw new Error('Add Mermaid code to preview a diagram.');
         if (source.length > 50000) throw new Error('Diagram is too large (50,000 characters maximum).');
         mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true,
-            theme: '${dark ? 'dark' : 'default'}', fontFamily: 'system-ui', maxTextSize: 50000, maxEdges: 500,
+            theme: theme === 'dark' ? 'dark' : 'default', fontFamily: 'system-ui', maxTextSize: 50000, maxEdges: 500,
             secure: ['secure', 'securityLevel', 'startOnLoad', 'suppressErrorRendering', 'maxTextSize', 'maxEdges', 'theme', 'themeCSS', 'fontFamily', 'htmlLabels'],
             htmlLabels: false });
-        const result = await mermaid.render('diagram', source);
+        const result = await mermaid.render('diagram-' + theme, source);
         const template = document.createElement('template');
         template.innerHTML = result.svg;
         template.content.querySelectorAll('script,iframe,object,embed,foreignObject').forEach(el => el.remove());
@@ -38,12 +38,30 @@ try { localStorage; } catch { const m = new Map(); Object.defineProperty(window,
                 if (/^on/i.test(attr.name) || (['href', 'xlink:href', 'src'].includes(attr.name) && !attr.value.startsWith('#'))) el.removeAttribute(attr.name);
             }
         });
-        stage.replaceChildren(template.content);
-        const svg = stage.querySelector('svg');
+        const svg = template.content.querySelector('svg');
         if (!svg) throw new Error('Unable to render diagram.');
+        return svg;
+    }
+    try {
+        let theme = document.body.dataset.theme;
+        let svg = await render(theme);
+        stage.replaceChildren(svg);
+        const versions = new Map([[theme, svg]]);
         const original = svg.getAttribute('viewBox').trim().split(/[ ,]+/).map(Number);
         let view = [...original];
         const apply = () => svg.setAttribute('viewBox', view.join(' '));
+        // Keep the current SVG visible until the alternate theme is ready.
+        async function recolor(next) {
+            theme = next;
+            if (theme === document.body.dataset.theme) return;
+            if (!versions.has(next)) versions.set(next, render(next));
+            const updated = await versions.get(next);
+            if (theme !== next) return;
+            svg = updated;
+            apply();
+            stage.replaceChildren(svg);
+            document.body.dataset.theme = next;
+        }
         function zoom(factor) {
             const scale = Math.max(0.5, Math.min(12, original[2] / view[2] * factor));
             const width = original[2] / scale, height = original[3] / scale;
@@ -52,6 +70,10 @@ try { localStorage; } catch { const m = new Map(); Object.defineProperty(window,
         }
         addEventListener('message', event => {
             if (event.source !== parent || event.data?.type !== 'mermaid') return;
+            if (event.data.action === 'theme') {
+                const next = event.data.dark ? 'dark' : 'light';
+                recolor(next).catch(() => versions.delete(next));
+            }
             if (event.data.action === 'in') zoom(1.25);
             if (event.data.action === 'out') zoom(0.8);
             if (event.data.action === 'reset') { view = [...original]; apply(); }

@@ -81,9 +81,8 @@ function LinkTool({ editor, className }: { editor: Editor | null; className: str
     );
 }
 
-// `bare`: no frame, for the phone strip that fills the whole bar.
-export function Toolbar({ editor, bare }: { editor: Editor | null; bare?: boolean }) {
-    const buttonClass = bare ? 'aria-pressed:bg-accent' : 'size-8 aria-pressed:bg-accent';
+export function Toolbar({ editor }: { editor: Editor | null }) {
+    const buttonClass = 'lg:size-8 aria-pressed:bg-accent';
     const [, tick] = useState(0);
     useEffect(() => {
         if (!editor) return;
@@ -92,7 +91,7 @@ export function Toolbar({ editor, bare }: { editor: Editor | null; bare?: boolea
         return () => { editor.off('transaction', update); };
     }, [editor]);
     return (
-        <div role="toolbar" aria-label="Formatting" className={`scrollbar-none flex max-w-full min-w-0 items-center gap-0.5 overflow-x-auto ${bare ? '' : 'rounded-lg border border-border/50 bg-muted/25 p-0.5'}`}>
+        <div role="toolbar" aria-label="Formatting" className="scrollbar-none flex max-w-full min-w-0 items-center gap-0.5 overflow-x-auto p-0.5">
             {tools.map((tool, i) => tool === 'link' ? <LinkTool key="link" editor={editor} className={buttonClass} /> : tool ? (
                 <IconButton
                     key={tool.label}
@@ -105,7 +104,7 @@ export function Toolbar({ editor, bare }: { editor: Editor | null; bare?: boolea
                 >
                     {tool.icon}
                 </IconButton>
-            ) : <span key={i} className="mx-1 h-4 w-px shrink-0 bg-border" aria-hidden="true" />)}
+            ) : <span key={i} className="w-2 shrink-0" aria-hidden="true" />)}
         </div>
     );
 }

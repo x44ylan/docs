@@ -52,8 +52,16 @@ const nullableId = (value: unknown) => {
 
 api.get('/home', c => {
     const user = c.get('user');
-    return c.json({ user, vaults: notes.visibleVaults(user), pins: notes.pins(user), recent: notes.recent(user) });
+    const vaults = notes.visibleVaults(user);
+    const pins = notes.pins(user);
+    // The MCP home tool still uses the original summary, including recent notes.
+    if (c.req.query('paths')) return c.json({ user, vaults, pins: pins.map(withPath) });
+    return c.json({ user, vaults, pins, recent: notes.recent(user) });
 });
+
+function withPath<T extends { id: number }>(note: T) {
+    return { ...note, path: notes.path(note.id) };
+}
 
 api.patch('/me', async c => {
     const { name } = await body<{ name?: unknown }>(c);
@@ -186,6 +194,8 @@ api.patch('/vaults/:vault/share', async c => {
 
 // --- Nodes -----------------------------------------------------------------
 
+api.get('/vaults/:vault/nodes', c => c.json(notes.tree(vaultOf(c))));
+
 api.post('/vaults/:vault/nodes', async c => {
     const vaultId = vaultOf(c);
     const input = await body<{ name?: unknown; parent_id?: unknown; kind?: unknown }>(c);
@@ -268,7 +278,8 @@ api.delete('/vaults/:vault/trash/:node', c => {
 
 api.get('/search', c => {
     const vault = c.req.query('vault');
-    return c.json(notes.search(c.get('user'), (c.req.query('q') ?? '').slice(0, 200), vault ? Number(vault) : undefined));
+    const results = notes.search(c.get('user'), (c.req.query('q') ?? '').slice(0, 200), vault ? Number(vault) : undefined);
+    return c.json(c.req.query('paths') ? results.map(withPath) : results);
 });
 
 // --- Attachments -----------------------------------------------------------
@@ -292,6 +303,13 @@ export const sendFile = (c: Context, file: notes.Node) =>
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'private, max-age=300',
     });
+
+// Directory entries have an exact ID even when two paths look alike.
+api.get('/vaults/:vault/nodes/:node/content', c => {
+    const file = noteIn(c);
+    if (file.kind !== 'file' || !existsSync(blob(file.id))) throw new HttpError(404);
+    return sendFile(c, file);
+});
 
 api.get('/vaults/:vault/files', c => {
     const vaultId = vaultOf(c);

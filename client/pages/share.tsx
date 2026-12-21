@@ -1,5 +1,5 @@
 // Public read-only link: the vault's notes as rendered HTML, no editing.
-import { IconChevronRight, IconFileText, IconFolder, IconLayoutSidebar, IconListDetails, IconMoon, IconSun } from '@tabler/icons-react';
+import { IconLayoutSidebar, IconListDetails, IconMoon, IconSun } from '@tabler/icons-react';
 import DOMPurify from 'dompurify';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router';
@@ -7,13 +7,14 @@ import type { TreeNode } from '../api.ts';
 import { NoteNavigation } from '../components/note-navigation.tsx';
 import { ResizableSidebar } from '../components/resizable-sidebar.tsx';
 import { Contents, PageOutline, type Heading } from '../components/contents.tsx';
-import { Header, DocIcon } from '../components/header.tsx';
+import { Header, noteCrumbs } from '../components/header.tsx';
+import { TreeEntry } from '../components/tree-entry.tsx';
 import { buildTree, resolve } from '../tree.ts';
 import { createLazyLowlight } from '../editor/lowlight.ts';
 import { imageFrame } from '../editor/image.ts';
 import type { RootContent } from 'hast';
 import { title, useTheme } from '../theme.ts';
-import { cn, IconButton, Popover, PopoverContent, PopoverTrigger } from '../ui.tsx';
+import { IconButton, Popover, PopoverContent, PopoverTrigger } from '../ui.tsx';
 
 type Shared = { name: string; nodes: Pick<TreeNode, 'id' | 'parent_id' | 'name' | 'kind' | 'reading_position'>[]; note: { id: number; name: string; path: string; html: string } | null };
 
@@ -123,14 +124,15 @@ export function Share() {
         return () => { alive = false; observer.disconnect(); mounted.forEach(preview => preview.unmount()); };
     }, [html, diagrams]);
 
+    const open = (id: number) => { setParams({ file: String(id) }); if (innerWidth < 1024) setSidebar(false); };
     if (error) return <div className="flex h-dvh items-center justify-center p-6 text-sm text-muted-foreground">{error}</div>;
     return (
         <div className="flex h-dvh flex-col">
             <Header
-                brand={<span className="inline-flex size-9 shrink-0 items-center justify-center"><DocIcon /></span>}
+                shared
                 lead={<IconButton label="Toggle notes" className="max-sm:hidden" onClick={() => setSidebar(s => !s)}><IconLayoutSidebar /></IconButton>}
-                crumbs={!data ? [] : data.note && data.note.name !== data.name ? [{ label: data.name }, { label: data.note.name }] : [{ label: data.name }]}
-                actions={headings.length >= 2 && (
+                crumbs={data ? noteCrumbs(tree, data.name, data.note, open, file ? () => setParams({}) : undefined) : []}
+                actions={<>{headings.length >= 2 && (
                     <Popover open={contentsOpen} onOpenChange={setContentsOpen}>
                         <PopoverTrigger asChild><IconButton label="Contents" className="xl:hidden"><IconListDetails /></IconButton></PopoverTrigger>
                         <PopoverContent className="w-[min(17rem,calc(100vw-1rem))]">
@@ -141,21 +143,22 @@ export function Share() {
                         </PopoverContent>
                     </Popover>
                 )}
-                account={<IconButton label={dark ? 'Light mode' : 'Dark mode'} onClick={toggle}>{dark ? <IconSun /> : <IconMoon />}</IconButton>}
+                    <IconButton label={dark ? 'Light mode' : 'Dark mode'} onClick={toggle}>{dark ? <IconSun /> : <IconMoon />}</IconButton>
+                </>}
                 onTitle={innerWidth < 640 ? () => setSidebar(s => !s) : undefined}
             />
             <div className="flex min-h-0 flex-1">
                 {sidebar && data && (
-                    <ResizableSidebar side="left" initial={256} className="relative border-r bg-popover max-lg:absolute max-lg:top-14 max-lg:bottom-0 max-lg:left-0 max-lg:z-30 max-lg:w-[80%]! max-lg:max-w-[300px]">
-                        <div className="h-full overflow-y-auto p-2">
-                            <Branch tree={tree} parent={null} depth={0} selected={data.note?.id} open={id => { setParams({ file: String(id) }); if (innerWidth < 1024) setSidebar(false); }} />
-                        </div>
+                    <ResizableSidebar side="left" initial={240} className="relative border-r bg-background max-lg:absolute max-lg:top-14 max-lg:bottom-0 max-lg:left-0 max-lg:z-30 max-lg:w-[80%]! max-lg:max-w-[300px]">
+                        <nav aria-label="Notes" className="docs-ui h-full overflow-y-auto px-2 py-4">
+                            <Branch tree={tree} parent={null} depth={0} selected={data.note?.id} open={open} />
+                        </nav>
                     </ResizableSidebar>
                 )}
                 <main ref={main} className="page-scroll min-w-0 flex-1 overflow-y-auto">
                     <div className="mx-auto flex min-h-full w-full">
                         <div className="min-w-0 flex-1">
-                            <div className="mx-auto max-w-[46rem] px-4 pt-6 sm:px-8 sm:pt-10">
+                            <div className="document-column">
                                 {data?.note && <NoteNavigation tree={tree} id={data.note.id} />}
                                 {data && !data.note && (
                                     <div role="status" className="text-sm text-muted-foreground">
@@ -196,7 +199,7 @@ function Branch({ tree, parent, depth, selected, open }: { tree: ReturnType<type
     return (
         <ul>
             {(tree.children.get(parent) ?? []).filter(n => n.kind !== 'file').map(node => {
-                const kids = !!tree.children.get(node.id)?.length;
+                const kids = tree.children.get(node.id)?.some(child => child.kind !== 'file');
                 const isOpen = expanded.has(node.id);
                 const toggle = () => setExpanded(previous => {
                     const next = new Set(previous);
@@ -206,16 +209,8 @@ function Branch({ tree, parent, depth, selected, open }: { tree: ReturnType<type
                 });
                 return (
                     <li key={node.id}>
-                        <div style={{ paddingLeft: depth * 14 }} className={cn('flex min-h-11 items-center rounded-md text-sm sm:min-h-8', selected === node.id ? 'bg-selected text-selected-foreground' : 'text-muted-foreground hover:bg-accent')}>
-                            {kids ? (
-                                <button type="button" aria-label={isOpen ? 'Collapse' : 'Expand'} aria-expanded={isOpen} className="flex h-8 w-6 items-center justify-center" onClick={toggle}>
-                                    <IconChevronRight className={cn('size-3.5', isOpen && 'rotate-90')} />
-                                </button>
-                            ) : <span className="w-6" />}
-                            <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" disabled={node.kind === 'folder' && !kids} aria-expanded={node.kind === 'folder' && kids ? isOpen : undefined} onClick={node.kind === 'folder' ? toggle : () => open(node.id)}>
-                                {node.kind === 'folder' ? <IconFolder className="size-3.5 shrink-0" /> : <IconFileText className="size-3.5 shrink-0" />}
-                                <span className="truncate">{node.name}</span>
-                            </button>
+                        <div style={{ paddingLeft: depth * 14 }} className="tree-row pr-2" data-current={selected === node.id}>
+                            <TreeEntry node={node} expanded={kids ? isOpen : undefined} toggle={toggle} open={() => open(node.id)} />
                         </div>
                         {kids && isOpen && <Branch tree={tree} parent={node.id} depth={depth + 1} selected={selected} open={open} />}
                     </li>
