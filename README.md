@@ -20,6 +20,8 @@ CF_ACCESS_TEAM_DOMAIN=team.cloudflareaccess.com CF_ACCESS_AUD=<aud> DOCS_DATA=./
 
 Or `docker build -t docs .` and mount a volume at `/data`. Tests: `npm test`.
 
+Use `npm run check` for a one-off type check. During repeated edits, run `npm run check:watch` in a separate terminal and wait for the diagnostics after each save. Stop it with Ctrl+C when done to release memory. Both commands cache type information under `node_modules/.cache`; `npm ci` clears it.
+
 ## Credits
 
 Originally based on [Many Notes](https://github.com/brufdev/many-notes/tree/v0.18.0) ([MIT](LICENSE)).

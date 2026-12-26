@@ -8,6 +8,8 @@
         "erasableSyntaxOnly": true,
         "verbatimModuleSyntax": true,
         "noEmit": true,
+        "incremental": true,
+        "tsBuildInfoFile": "./node_modules/.cache/check.tsbuildinfo",
         "strict": true,
         "skipLibCheck": true,
         "jsx": "react-jsx",
