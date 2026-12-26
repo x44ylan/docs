@@ -1,12 +1,12 @@
 // End-to-end suite. Starts the built app on a throwaway data folder with test
 // Access keys, drives it through HTTP, MCP, WebSockets and a real browser, and
 // writes artifacts/e2e/report.json plus screenshots.
-//   npm run build && node tests/run.ts [base URL of a running app]
+//   npm run build && node tests/run.ts [check name prefix]
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider';
-import { chromium, type Browser, type Page } from 'playwright';
+import type { Browser, Page } from 'playwright';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
 import { env, token } from './access.ts';
@@ -546,11 +546,15 @@ try {
     });
 
     // --- Browser ----------------------------------------------------------
-    browser = await chromium.launch();
+    // Filtered HTTP, MCP and sync checks don't need a Chromium installation.
+    const newContext = async (options: Parameters<Browser['newContext']>[0]) => {
+        browser ??= await (await import('playwright')).chromium.launch();
+        return browser.newContext(options);
+    };
     const open = async (viewport: { width: number; height: number }, who = alex, theme: 'light' | 'dark' = 'light', touch = false) => {
         // Like Cloudflare: the CF_Authorization cookie rides on every request,
         // including the WebSocket upgrade.
-        const context = await browser!.newContext({ viewport, colorScheme: theme, hasTouch: touch, isMobile: touch });
+        const context = await newContext({ viewport, colorScheme: theme, hasTouch: touch, isMobile: touch });
         await context.addCookies([{ name: 'CF_Authorization', value: who, url: base }]);
         // Top-level page only: sandboxed preview frames have no storage.
         await context.addInitScript(() => { if (window === window.top && !localStorage.getItem('mode')) localStorage.setItem('mode', 'edit'); });
@@ -2108,7 +2112,7 @@ try {
         await vaultPage.goto(`${base}/vaults/${vault.id}?file=${note.id}`);
         await editorReady(vaultPage);
         const color = (page: Page) => page.locator('.note .hljs-keyword').first().evaluate(el => getComputedStyle(el).color);
-        const context = await browser!.newContext({ viewport: { width: 390, height: 844 }, colorScheme: 'light' });
+        const context = await newContext({ viewport: { width: 390, height: 844 }, colorScheme: 'light' });
         const page = await context.newPage();
         await page.goto(`${base}/share/${link}?file=${note.id}`);
         const light = await color(page);
@@ -2128,7 +2132,7 @@ try {
         const note = await mcp('create', { vaultId: vault.id, name: 'Shared diagrams', content:
             '# Shared diagrams\n\n```mermaid\nflowchart LR\n  A["Input"] --> B["Output"]\n```\n\nText between charts.\n\n```mermaid\nflowchart TD\n  C["Start"] --> D["Finish"]\n```\n' });
         const link = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
-        const context = await browser!.newContext({ viewport: { width: 390, height: 844 } });
+        const context = await newContext({ viewport: { width: 390, height: 844 } });
         const page = await context.newPage();
         await page.goto(`${base}/share/${link}?file=${note.id}`);
         const frames = page.locator('article iframe[title="Mermaid preview"]');
@@ -2160,7 +2164,7 @@ try {
         const shared = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
         const note = await mcp('create', { vaultId: vault.id, name: 'Public outline', content:
             '# Overview\n\n' + 'Introduction.\n\n'.repeat(45) + '## Details\n\n' + 'Evidence.\n\n'.repeat(45) + '## Details\n\n[Child](/Labs/Child.md)' });
-        const context = await browser!.newContext({ viewport: { width: 1440, height: 900 } });
+        const context = await newContext({ viewport: { width: 1440, height: 900 } });
         const page = await context.newPage();
         await page.goto(`${base}/share/${shared}?file=${note.id}`);
         const rail = page.getByRole('navigation', { name: 'On this page' });
@@ -2182,7 +2186,7 @@ try {
 
     await check('browser: public link renders read-only on a phone without signing in', async () => {
         const token$ = (await call('PATCH', `/vaults/${vault.id}/share`, { link: true })).data.share_token;
-        const context = await browser!.newContext({ viewport: { width: 390, height: 844 } });
+        const context = await newContext({ viewport: { width: 390, height: 844 } });
         const page = await context.newPage();
         await page.goto(`${base}/share/${token$}?file=${main}`);
         await page.locator('article a', { hasText: 'Child' }).first().waitFor();
