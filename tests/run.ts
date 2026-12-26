@@ -36,6 +36,18 @@ await start();
 const alex = await token('alex@example.test', { name: 'Alex' });
 const sam = await token('sam@example.test', { name: 'Sam' });
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+// Give slow runners room for autosave, but return on the first observed update.
+// Only retry a false condition; request failures and assertions propagate.
+async function until(label: string, ready: () => boolean | Promise<boolean>, timeout = 5000) {
+    const deadline = performance.now() + timeout;
+    let delay = 20;
+    while (!await ready()) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw new Error(`Timed out waiting for ${label}`);
+        await wait(Math.min(remaining, delay));
+        delay = Math.min(250, delay * 2);
+    }
+}
 async function call<T = any>(method: string, path: string, body?: unknown, who = alex): Promise<{ status: number; data: T }> {
     const r = await fetch(`${base}/api${path}`, { method, headers: { 'cf-access-jwt-assertion': who, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await r.text();
@@ -90,6 +102,18 @@ try {
     const vault = (await call('POST', '/vaults', { name: 'Labs' })).data;
     const main = (await call('GET', `/vaults/${vault.id}`)).data.main as number;
     const child = (await call('POST', `/vaults/${vault.id}/nodes`, { name: 'Child', parent_id: main })).data;
+    // The server atomically replaces the mirror after committing to SQLite.
+    // Wait locally, then assert the result through the API as a client would.
+    const waitForSave = (path: string, ...edits: string[]) => until(`edits in ${path}`, () => {
+        const content = readFileSync(`${data}/files/${vault.id}/${path}`, 'utf8');
+        return edits.every(edit => content.includes(edit));
+    });
+    // Filtered runs skip the earlier sign-in and sharing scenarios.
+    const inviteSam = async () => {
+        const me = (await call('GET', '/home', undefined, sam)).data.user;
+        assert.equal((await call('POST', `/vaults/${vault.id}/members`, { email: 'sam@example.test' })).status, 204);
+        return me;
+    };
 
     await check('vaults: new vault has a main note; strangers cannot see it', async () => {
         assert.ok(main);
@@ -120,10 +144,10 @@ try {
             return (fragment.get(0) as Y.XmlElement).get(0) as Y.XmlText;
         };
         para(a.doc);
-        await wait(300);
+        await until('second editor to receive the paragraph', () => b.doc.getXmlFragment('default').length > 0);
         para(a.doc).insert(0, 'alpha ');
         para(b.doc).insert(0, 'beta ');
-        await wait(2800);
+        await waitForSave('Labs/Child.md', 'alpha', 'beta');
         const text = para(a.doc).toString();
         assert.ok(text.includes('alpha') && text.includes('beta'), text);
         assert.equal(para(b.doc).toString(), text);
@@ -137,7 +161,7 @@ try {
         const a = live(`note:${main}`);
         await a.synced;
         await mcp('update', { noteId: main, operation: 'replace', content: '# Labs\n\nSee [Child](/Labs/Child.md).\n' });
-        await wait(300);
+        await until('live replacement', () => a.doc.getXmlFragment('default').toString().includes('/Labs/Child.md'));
         assert.match(a.doc.getXmlFragment('default').toString(), /href="\/Labs\/Child.md"/);
         const versions = (await call('GET', `/vaults/${vault.id}/nodes/${main}/versions`)).data;
         assert.ok(versions.some((v: { source: string }) => v.source === 'mcp'));
@@ -145,11 +169,10 @@ try {
     });
 
     await check('co-editing: removing a member closes their live connection', async () => {
-        await call('POST', `/vaults/${vault.id}/members`, { email: 'sam@example.test' });
+        const me = await inviteSam();
         const s = live(`note:${main}`, sam);
         await s.synced;
         const closed = new Promise<void>(resolve => s.provider.on('close', () => resolve()));
-        const me = (await call('GET', '/home', undefined, sam)).data.user;
         await call('DELETE', `/vaults/${vault.id}/members/${me.id}`);
         await Promise.race([closed, wait(3000).then(() => { throw new Error('still connected'); })]);
         s.close();
@@ -161,13 +184,13 @@ try {
         const a = live(`note:${main}`);
         await a.synced;
         await call('PATCH', `/vaults/${vault.id}/nodes/${child.id}`, { name: 'Kid' });
-        await wait(300);
+        await until('renamed link', () => a.doc.getXmlFragment('default').toString().includes('/Labs/Kid.md'));
         assert.match(a.doc.getXmlFragment('default').toString(), /href="\/Labs\/Kid.md"/);
         await call('PATCH', `/vaults/${vault.id}/nodes/${child.id}`, { parent_id: null });
-        await wait(300);
+        await until('moved link', () => a.doc.getXmlFragment('default').toString().includes('href="/Kid.md"'));
         assert.match((await mcp('read', { noteId: main })).content, /\]\(\/Kid\.md\)/);
         await call('PATCH', `/vaults/${vault.id}/nodes/${child.id}`, { parent_id: main, name: 'Child' });
-        await wait(300);
+        await until('restored link', () => a.doc.getXmlFragment('default').toString().includes('/Labs/Child.md'));
         assert.match((await mcp('read', { noteId: main })).content, /\]\(\/Labs\/Child\.md\)/);
         a.close();
     });
@@ -287,7 +310,7 @@ try {
         const a = live(`note:${note.id}`);
         await a.synced;
         await mcp('update', { noteId: note.id, content: '\n\ntail\n' });
-        await wait(2600);
+        await until('live Markdown update', () => a.doc.getXmlFragment('default').toString().includes('tail'));
         const saved = (await mcp('read', { noteId: note.id })).content;
         assert.equal(saved, `${once.replace(/\n$/, '')}\n\ntail\n`);
         for (const piece of ['<div>raw html</div>', 'ATT&CK', 'snake_case', '\\*not em\\*', '#tag', 'https://example.test', '| 1 | 2 |', '- [x] done', '```mermaid']) {
@@ -310,7 +333,7 @@ try {
         assert.doesNotMatch(text(b.doc).toString(), /offline-a/);
         assert.doesNotMatch(text(a.doc).toString(), /online-b/);
         await a.socket.connect();
-        await wait(2800);
+        await waitForSave('Offline.md', 'offline-a', 'online-b');
         const saved = (await mcp('read', { noteId: note.id })).content;
         assert.ok(saved.includes('offline-a') && saved.includes('online-b') && saved.includes('shared'), saved);
         a.close(); b.close();
@@ -322,14 +345,14 @@ try {
         await a.synced;
         const p = (a.doc.getXmlFragment('default').get(0) as Y.XmlElement).get(0) as Y.XmlText;
         p.insert(0, 'typed ');
-        await wait(300);
+        await until('edit acknowledgement', () => !a.provider.hasUnsyncedChanges);
         await stop('SIGTERM');
         await start();
         assert.match((await mcp('read', { noteId: note.id })).content, /typed before/);
         // The open editor reconnects on its own and its next edit is saved.
         await new Promise<void>((resolve, reject) => { a.provider.on('synced', () => resolve()); setTimeout(() => reject(new Error('no reconnect')), 15000); });
         p.insert(0, 'again ');
-        await wait(2800);
+        await waitForSave('Restart.md', 'again typed before');
         assert.match((await mcp('read', { noteId: note.id })).content, /again typed before/);
         a.close();
     });
@@ -468,7 +491,10 @@ try {
         const before = await loaded();
         assert.ok(notes.every(n => before.includes(`note:${n.id}`)), before.join());
         sessions.forEach(s => s.close());
-        await wait(3000);
+        await until('idle documents to unload', async () => {
+            const current = await loaded();
+            return notes.every(n => !current.includes(`note:${n.id}`));
+        });
         const after = await loaded();
         assert.ok(notes.every(n => !after.includes(`note:${n.id}`)), after.join());
         for (const n of notes) await mcp('delete', { noteId: n.id });
@@ -538,7 +564,7 @@ try {
             for (let i = 0; i < 40 && !b.doc.getXmlFragment('default').toString().includes('Live'); i++) await wait(25);
             assert.match(b.doc.getXmlFragment('default').toString(), /Live/);
             await mcp('move', { noteId: item.id, parentId: null });
-            await wait(250);
+            await until('moved image path', () => b.doc.getXmlFragment('default').toString().includes('src="/Labs/fresh.png"'));
             const text = b.doc.getXmlFragment('default').toString();
             assert.match(text, /src="\/Labs\/fresh.png"/);
             assert.ok(text.includes('![Demo](fresh.png)'), 'rewrote literal code');
@@ -625,11 +651,6 @@ try {
         await page.context().close();
     });
 
-    // Filtered runs skip the earlier sign-in and sharing scenarios.
-    const inviteSam = async () => {
-        await call('GET', '/home', undefined, sam);
-        assert.equal((await call('POST', `/vaults/${vault.id}/members`, { email: 'sam@example.test' })).status, 204);
-    };
     await check('browser: two people see each other typing, with named cursors', async () => {
         await inviteSam();
         const a = await open({ width: 1280, height: 800 });
@@ -704,7 +725,7 @@ try {
         await page.context().setOffline(false);
         await page.evaluate(() => dispatchEvent(new Event('online')));
         await page.getByRole('status', { name: 'Offline' }).waitFor({ state: 'detached', timeout: 20000 });
-        await wait(2600);
+        await waitForSave('Labs.md', 'typed-offline');
         assert.match((await mcp('read', { noteId: main })).content, /typed-offline/);
         await call('DELETE', `/vaults/${vault.id}/nodes/${added.id}`);
         assert.deepEqual(errors, []);
@@ -944,6 +965,11 @@ try {
         const editor = page.locator('.ProseMirror[contenteditable=true]');
         const code = editor.locator('pre code');
         await code.first().click();
+        // ProseMirror applies the browser selection on a selectionchange event.
+        await page.waitForFunction(() => {
+            const view = document.querySelector<HTMLElement & { editor: import('@tiptap/core').Editor }>('.ProseMirror');
+            return view?.editor.state.selection.$from.parent.type.name === 'codeBlock';
+        }, undefined, { timeout: 2000 });
         for (let i = 0; i < 2; i++) {
             await page.keyboard.press('ControlOrMeta+a');
             assert.equal(await page.evaluate(() => getSelection()?.toString()), 'const x = 1;\n  run(x);');
@@ -1063,7 +1089,7 @@ try {
         await page.keyboard.press('Enter');
         await snap('picked');
         writeFileSync(`${artifacts}/debug-slash.txt`, trace.join('\n'));
-        await wait(2600);
+        await waitForSave('Labs.md', '[Grand](/Labs/Child/Grand.md)');
         const saved = (await mcp('read', { noteId: main })).content as string;
         assert.match(saved, /^## Section two$/m);
         assert.match(saved, /\[Grand\]\(\/Labs\/Child\/Grand\.md\)/);
@@ -2072,7 +2098,12 @@ try {
         await page.waitForFunction(() => getSelection()?.anchorNode?.parentElement?.classList.contains('note-subheader'));
         await page.keyboard.press('Home');
         await page.keyboard.press('Shift+End');
-        await page.waitForFunction(expected => getSelection()?.toString() === expected, text);
+        await page.waitForFunction(expected => {
+            const view = document.querySelector<HTMLElement & { editor: import('@tiptap/core').Editor }>('.ProseMirror');
+            const state = view?.editor.state;
+            return state && getSelection()?.toString() === expected &&
+                state.doc.textBetween(state.selection.from, state.selection.to) === expected;
+        }, text, { timeout: 2000 });
         await page.keyboard.press('Backspace');
         await page.waitForFunction(() => document.querySelector('.ProseMirror .note-subheader')?.textContent === '');
         await page.keyboard.press('Enter');
