@@ -81,7 +81,7 @@ function Crumbs({ items, shared, onTitle, tight, offline }: { items: Crumb[]; sh
                     <span className={cn('flex min-w-0 items-center', i > 0 && 'max-sm:hidden', crumb ? 'max-w-[28%]' : 'shrink-0', i === 0 && 'max-sm:shrink-0')}>
                         {crumb ? (
                             crumb.onClick
-                                ? <button type="button" onClick={crumb.onClick} className={cn(step, 'max-w-40 text-muted-foreground hover:text-foreground')}>{crumb.label}</button>
+                                ? <button type="button" onClick={crumb.onClick} className={cn(step, 'min-w-8 max-w-40 text-muted-foreground hover:text-foreground')}>{crumb.label}</button>
                                 : <span className={cn(step, 'flex max-w-40 items-center text-muted-foreground')}>{crumb.label}</span>
                         ) : (
                             <Menu>
