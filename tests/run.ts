@@ -4,7 +4,10 @@
 //   npm run build && node tests/run.ts [check name prefix]
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from '@hocuspocus/provider';
 import type { Browser, Page } from 'playwright';
 import WebSocket from 'ws';
@@ -13,28 +16,30 @@ import { env, token } from './access.ts';
 
 const artifacts = 'artifacts/e2e';
 mkdirSync(artifacts, { recursive: true });
-const data = mkdtempSync('/tmp/docs-e2e-');
+let data: string | undefined;
 const port = 3990 + Math.floor(Math.random() * 9);
 const base = `http://127.0.0.1:${port}`;
 const serverLog: string[] = [];
 // The server can be restarted mid-run (persistence and reconnect checks).
-let server!: ReturnType<typeof spawn>;
+let server: ReturnType<typeof spawn> | undefined;
 async function start() {
-    server = spawn('node', ['server/main.ts'], { env: { ...process.env, ...env, DOCS_DATA: data, PORT: String(port), APP_URL: base }, stdio: ['ignore', 'ignore', 'pipe'] });
+    server = spawn(process.execPath, ['server/main.ts'], { env: { ...process.env, ...env, DOCS_DATA: data, PORT: String(port), APP_URL: base }, stdio: ['ignore', 'ignore', 'pipe'] });
     server.stderr!.on('data', chunk => serverLog.push(String(chunk)));
-    for (let i = 0; i < 100; i++) { try { if ((await fetch(`${base}/up`)).ok) return; } catch { /* starting */ } await new Promise(r => setTimeout(r, 100)); }
+    await once(server, 'spawn');
+    for (let i = 0; i < 100; i++) {
+        if (server.exitCode !== null || server.signalCode !== null) throw new Error(`Server exited during startup (${server.signalCode ?? server.exitCode}). See ${artifacts}/report.json`);
+        try { if ((await fetch(`${base}/up`)).ok) return; } catch { /* starting */ }
+        await wait(100);
+    }
     throw new Error('server did not start');
 }
 async function stop(signal: NodeJS.Signals = 'SIGTERM') {
-    if (server.exitCode !== null || server.signalCode !== null) return;
-    const exited = new Promise(resolve => server.once('exit', resolve));
+    if (!server?.pid || server.exitCode !== null || server.signalCode !== null) return;
+    const exited = once(server, 'exit');
     server.kill(signal);
     await exited;
 }
-await start();
-
-const alex = await token('alex@example.test', { name: 'Alex' });
-const sam = await token('sam@example.test', { name: 'Sam' });
+let alex: string;
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 // Give slow runners room for autosave, but return on the first observed update.
 // Only retry a false condition; request failures and assertions propagate.
@@ -70,10 +75,14 @@ function live(name: string, who = alex) {
 
 const checks: { name: string; ok: boolean; error?: string }[] = [];
 const only = process.argv[2];
+function fail(name: string, error: unknown) {
+    checks.push({ name, ok: false, error: error instanceof Error ? error.stack ?? error.message : String(error) });
+    console.error(`FAIL ${name}\n     ${error instanceof Error ? error.message : String(error)}`);
+}
 async function check(name: string, fn: () => Promise<void>) {
     if (only && !name.startsWith(only)) return;
     try { await fn(); checks.push({ name, ok: true }); console.log(`ok   ${name}`); }
-    catch (error) { checks.push({ name, ok: false, error: String((error as Error).stack ?? error) }); console.log(`FAIL ${name}\n     ${(error as Error).message}`); }
+    catch (error) { fail(name, error); }
     finally {
         // A failed check can leave a large document or a crashed renderer behind.
         if (browser) await Promise.allSettled(browser.contexts().map(context => context.close()));
@@ -82,6 +91,14 @@ async function check(name: string, fn: () => Promise<void>) {
 
 let browser: Browser | undefined;
 try {
+    if (!statSync('dist/index.html', { throwIfNoEntry: false })?.isFile() || !statSync('dist/assets', { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error('Missing client build (dist/index.html or dist/assets). Run npm run build before npm test.');
+    }
+    alex = await token('alex@example.test', { name: 'Alex' });
+    const sam = await token('sam@example.test', { name: 'Sam' });
+    data = mkdtempSync(join(tmpdir(), 'docs-e2e-'));
+    await start();
+
     // --- Auth ------------------------------------------------------------
     await check('auth: missing, forged, wrong-audience, expired and service tokens are rejected', async () => {
         assert.equal((await fetch(`${base}/api/home`)).status, 401);
@@ -2225,13 +2242,17 @@ try {
         await page.screenshot({ path: `${artifacts}/share-390.png` });
         await context.close();
     });
+    if (!checks.length) throw new Error(only ? `No checks matched prefix ${JSON.stringify(only)}.` : 'No checks ran.');
+} catch (error) {
+    fail('test runner', error);
 } finally {
-    await browser?.close();
-    await stop();
-    rmSync(data, { recursive: true, force: true });
-    const failed = checks.filter(c => !c.ok);
-    writeFileSync(`${artifacts}/report.json`, JSON.stringify({ finished: new Date().toISOString(), passed: checks.length - failed.length, failed: failed.length, checks, server: serverLog.join('').slice(-20000) }, null, 2));
-    console.log(`\n${checks.length - failed.length}/${checks.length} passed`);
-    // Live-sync clients keep reconnect timers alive; exit once reported.
-    process.exit(failed.length ? 1 : 0);
+    await browser?.close().catch(error => fail('close browser', error));
+    await stop().catch(error => fail('stop server', error));
+    try { if (data) rmSync(data, { recursive: true, force: true }); }
+    catch (error) { fail('remove test data', error); }
 }
+const failed = checks.filter(c => !c.ok);
+writeFileSync(`${artifacts}/report.json`, JSON.stringify({ finished: new Date().toISOString(), passed: checks.length - failed.length, failed: failed.length, checks, server: serverLog.join('').slice(-20000) }, null, 2));
+console.log(`\n${checks.length - failed.length}/${checks.length} passed`);
+// Live-sync clients keep reconnect timers alive; exit once reported.
+process.exit(failed.length ? 1 : 0);

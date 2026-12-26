@@ -18,7 +18,9 @@ npm ci --legacy-peer-deps && npm run build
 CF_ACCESS_TEAM_DOMAIN=team.cloudflareaccess.com CF_ACCESS_AUD=<aud> DOCS_DATA=./data npm start
 ```
 
-Or `docker build -t docs .` and mount a volume at `/data`. Tests: `npm test`.
+Or `docker build -t docs .` and mount a volume at `/data`.
+
+After `npm run build`, run `npm test` for the full suite or `npm test -- 'auth:'` for checks whose names start with `auth:`. A missing build or an unmatched prefix fails the run and records the error in `artifacts/e2e/report.json`.
 
 Use `npm run check` for a one-off type check. During repeated edits, run `npm run check:watch` in a separate terminal and wait for the diagnostics after each save. Stop it with Ctrl+C when done to release memory. Both commands cache type information under `node_modules/.cache`; `npm ci` clears it.
 
